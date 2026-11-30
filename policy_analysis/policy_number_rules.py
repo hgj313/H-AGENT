@@ -77,6 +77,28 @@ _MAIN_LABEL_RE = (
 
 _BATCH_NAME_PATTERN = re.compile(r"批单|批改|替换|批增|批减")
 
+# 批单号末尾的批改序号：`-2` / `-001` / `-006` / `-023` / `-112`
+_BATCH_SEQ_RE = re.compile(r"^(?P<main>[A-Z0-9]{%d,})-(\d{1,4})$" % _MIN_NO_LEN)
+
+
+def derive_main_from_batch(batch_no: str) -> str:
+    """从批单号推导主保单号（去掉末尾的批改序号）
+
+    例：
+        '6100601045020260000875-006' → '6100601045020260000875'
+        '662290212192026BZN00000765-001' → '662290212192026BZN00000765'
+
+    ⚠️ 批改序号是号码的**一部分**，只有在「推导主保单号」时才能去掉；
+       判定/存储批单号本身时绝不能截断（见 `_pick_more_specific`）。
+    ⚠️ 本函数只做**结构推导**，不保证推导结果在表里真实存在；
+       是否可信应由调用方用「同批单号的其它记录」交叉验证。
+    """
+    s = (batch_no or "").strip().upper()
+    m = _BATCH_SEQ_RE.match(s)
+    if not m:
+        return ""
+    return m.group("main")
+
 
 def classify_by_prefix(no: str) -> str:
     """按号段前缀判断类型，返回 "主" / "批" / "" """

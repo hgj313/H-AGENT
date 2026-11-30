@@ -83,3 +83,5 @@ _elevated_kill_result.json
 .lock_*
 # 工人保险清单去重备份：含姓名/证件号，勿提交
 _backup_dedup_workers.json
+# 补全「保险单号」的回写备份：含保单号，勿提交
+_backup_fill_missing_policy_no.json
