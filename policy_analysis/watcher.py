@@ -38,6 +38,44 @@ logger = logging.getLogger("policy_analysis")
 
 MAX_ATTEMPTS = 3
 
+# 额度/限流类临时错误的全局熔断时长（秒）
+# ⚠️ 2026-11-30 实测踩坑：MiniMax Token Plan 额度耗尽返回
+#    429 rate_limit_error（错误码 2056「已达到 Token Plan 用量上限」）。
+#    旧实现把它当确定性失败 → 每条记录 3 次后**永久放弃**，
+#    额度恢复后也不会自动重试（实测 9 条记录空号挂了 4 天）。
+#    → 现在临时错误不消耗 attempts，并用熔断避免无谓的 LLM 调用。
+QUOTA_COOLDOWN = 1800        # 30 分钟
+TRANSIENT_MAX = 200          # 临时错误累计上限（兜底防死循环）
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """判断是否「临时性」错误（额度/限流/网络/服务端）
+
+    临时错误不应导致记录被永久放弃 —— 额度恢复后必须能自动重试。
+    """
+    code = getattr(exc, "code", None)
+    if code in (1254290, 1254291, 99991400):
+        return True
+    status = getattr(exc, "status_code", None) or getattr(exc, "http_status", None)
+    if isinstance(status, int) and status >= 500:
+        return True
+    s = repr(exc).lower()
+    markers = (
+        "429", "rate_limit", "ratelimit", "token plan", "用量上限",
+        "timeout", "timed out", "connection", "temporarily",
+        "apitimeouterror", "service unavailable", "bad gateway",
+        # 飞书瞬时错误码（限流/频率/数据未就绪）
+        "99991400", "1254290", "1254291", "1254607",
+    )
+    return any(m in s for m in markers)
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    """是否「额度/限流」错误（需要全局熔断）"""
+    s = repr(exc).lower()
+    return ("429" in s or "rate_limit" in s or "token plan" in s
+            or "用量上限" in s)
+
 
 def _setup_logging():
     logger.setLevel(logging.INFO)
@@ -54,9 +92,24 @@ def _load_state() -> dict:
     if os.path.exists(PROCESSED_STATE_PATH):
         try:
             with open(PROCESSED_STATE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                state = json.load(f)
         except Exception:
             return {}
+        # 归一化：历史版本把 429（额度耗尽）也当确定性失败记了 attempts，
+        # 导致记录被永久放弃。启动时把「最后错误是临时性」的失败条目
+        # 标记为 transient，使其在额度恢复后能自动重试。
+        fixed = 0
+        for fp, st in state.items():
+            if not isinstance(st, dict) or not st.get("failed"):
+                continue
+            err = st.get("last_error") or ""
+            if not st.get("transient") and _is_transient_error(RuntimeError(err)):
+                st["transient"] = True
+                fixed += 1
+        if fixed:
+            logger.info("状态文件归一化：%d 条临时性失败标记为可重试", fixed)
+            _save_state(state)   # 归一化结果立即落盘（否则进程退出即丢）
+        return state
     return {}
 
 
@@ -91,6 +144,8 @@ class PolicyWatcher:
         self._analyzer = AIAnalyzer(llm_client=llm, pdf_parser=PyMuPDFParser())
         self._writer = PolicyWriter(self._client)
         self._state = _load_state()
+        # 额度熔断截止时间戳（0 = 未熔断）
+        self._quota_until = 0.0
 
     def _process_record(self, record: dict) -> None:
         record_id = record["record_id"]
@@ -107,8 +162,16 @@ class PolicyWatcher:
         fingerprint = f"{record_id}:{file_token}"
 
         st = self._state.get(fingerprint, {})
-        if st.get("attempts", 0) >= MAX_ATTEMPTS:
+        attempts = st.get("attempts", 0)
+        transient = bool(st.get("transient"))
+        # ⚠️ 只有**确定性失败**才消耗 attempts；临时错误（额度/网络）不消耗，
+        #    否则额度恢复后记录仍会被永久放弃（2026-11-30 实测踩坑）
+        if attempts >= MAX_ATTEMPTS and not transient:
             logger.warning("记录 %s 已连续失败 %d 次，放弃（需人工处理）", fingerprint, MAX_ATTEMPTS)
+            return
+        if transient and st.get("transient_attempts", 0) >= TRANSIENT_MAX:
+            logger.warning("记录 %s 临时性失败已达 %d 次，放弃（需人工处理）",
+                           fingerprint, st.get("transient_attempts"))
             return
 
         if not att_url:
@@ -173,16 +236,38 @@ class PolicyWatcher:
 
         except Exception as e:
             logger.exception("处理失败 %s: %s", fingerprint, e)
-            attempts = st.get("attempts", 0) + 1
-            self._state[fingerprint] = {
-                "failed": True,
-                "attempts": attempts,
-                "last_error": str(e)[:500],
-                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
+            if _is_transient_error(e):
+                # 临时错误（MiniMax 额度/限流、网络、5xx）：
+                #   不累加确定性失败次数 → 额度恢复后自动重试
+                if _is_quota_error(e):
+                    self._quota_until = time.time() + QUOTA_COOLDOWN
+                    logger.warning("检测到额度/限流错误 → 全局熔断 %d 分钟（期间不做 LLM 调用）",
+                                   QUOTA_COOLDOWN // 60)
+                self._state[fingerprint] = {
+                    "failed": True,
+                    "transient": True,
+                    "attempts": attempts,          # 保持不变，不消耗
+                    "transient_attempts": st.get("transient_attempts", 0) + 1,
+                    "last_error": str(e)[:500],
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            else:
+                # 确定性失败（PDF 损坏、格式无法识别等）：计入 attempts，
+                # 连续 MAX_ATTEMPTS 次后放弃，避免无限重试
+                self._state[fingerprint] = {
+                    "failed": True,
+                    "attempts": attempts + 1,
+                    "last_error": str(e)[:500],
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
 
     def run_once(self) -> None:
         """单次轮询"""
+        # 额度熔断中：跳过本轮，避免无谓的 LLM 调用与日志噪音
+        if self._quota_until > time.time():
+            remain = int(self._quota_until - time.time())
+            logger.info("额度熔断中，剩余 %d 秒，跳过本轮", remain)
+            return
         try:
             records = self._client.list_records(INSURANCE_POLICY_TABLE, page_size=500)
         except Exception as e:
@@ -215,8 +300,30 @@ class PolicyWatcher:
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="保单分析监听")
+    ap.add_argument("--reset-failed", action="store_true",
+                    help="清除所有失败记录的处理状态（让它们重新进入待处理队列）")
+    ap.add_argument("--once", action="store_true", help="只跑一轮就退出（调试用）")
+    args = ap.parse_args()
+
     _setup_logging()
+
+    if args.reset_failed:
+        state = _load_state()
+        reset = 0
+        for fp in list(state.keys()):
+            st = state.get(fp) or {}
+            if isinstance(st, dict) and st.get("failed"):
+                state.pop(fp, None)
+                reset += 1
+        _save_state(state)
+        logger.info("已清除 %d 条失败记录的处理状态（将重新处理）", reset)
+
     watcher = PolicyWatcher()
+    if args.once:
+        watcher.run_once()
+        return
     watcher.run_forever()
 
 

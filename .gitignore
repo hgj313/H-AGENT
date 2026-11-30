@@ -75,3 +75,6 @@ _verify_e2e_report.json
 _policy_diff_result.json
 _att_cache/
 import_local_pdfs.log
+_fill_empty_policy_no.json
+_elevated_kill.log
+_elevated_kill_result.json
