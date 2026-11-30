@@ -78,3 +78,8 @@ import_local_pdfs.log
 _fill_empty_policy_no.json
 _elevated_kill.log
 _elevated_kill_result.json
+# 跨进程写锁文件（policy_analysis/file_lock.py）
+.lock_worker_insurance
+.lock_*
+# 工人保险清单去重备份：含姓名/证件号，勿提交
+_backup_dedup_workers.json

@@ -80,9 +80,14 @@ def _parse_env_file(path: str) -> None:
 
 
 def load_feishu_config() -> dict:
-    """加载飞书凭证配置（复用 erp_feishu_direct 的 load_config）"""
+    """加载飞书凭证配置（复用 erp_feishu_direct 的 load_config）
+
+    ⚠️ timeout 提到 60s：拉「工人保险清单」整表（2672 行，含附件字段）
+    单页 500 条约 4.5s，偶发超时会打断整个任务。
+    """
     from erp_feishu_direct.config import load_config
     cfg = load_config()
+    cfg["feishu"]["timeout"] = 60
     return cfg["feishu"]
 
 

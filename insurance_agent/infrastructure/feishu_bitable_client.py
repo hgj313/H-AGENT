@@ -45,7 +45,14 @@ FEISHU_BASE_URL = "https://open.feishu.cn/open-apis"
 MAX_BATCH_SIZE = 500
 
 # 默认超时（秒）
-DEFAULT_TIMEOUT = 15
+#
+# ⚠️ 2026-11-30 从 15 提到 30：实测拉「工人保险清单」单页 500 条约 4.5s，
+# 但偶尔会超过 15s → ReadTimeout → 整个任务中断。
+DEFAULT_TIMEOUT = 30
+
+# 网络类异常重试次数（读超时 / 连接失败）
+_NETWORK_RETRIES = 3
+_NETWORK_BACKOFF = (1.0, 3.0, 6.0)
 
 # tenant_access_token 有效期 2 小时，提前 5 分钟刷新，避免边界失效
 _TOKEN_TTL_SECONDS = 2 * 60 * 60
@@ -159,12 +166,32 @@ class FeishuBitableClient:
             "Content-Type": "application/json; charset=utf-8",
         }
 
-        try:
-            resp = requests.request(
-                method, url, json=json_body, params=params, headers=headers, timeout=self._timeout
-            )
-        except requests.exceptions.RequestException as e:
-            raise FeishuBitableError(-1, f"网络异常: {e}") from e
+        # 网络类异常（读超时 / 连接失败）自动重试。
+        # ⚠️ 2026-11-30：批量拉表时单页偶尔超 15s 直接把整个任务打断，
+        #    加退避重试后成功率显著提升。业务错误码不做重试（重试也没用）。
+        last_exc: Optional[Exception] = None
+        resp = None
+        for attempt in range(_NETWORK_RETRIES):
+            try:
+                resp = requests.request(
+                    method, url, json=json_body, params=params,
+                    headers=headers, timeout=self._timeout,
+                )
+                break
+            except (requests.exceptions.Timeout,
+                    requests.exceptions.ConnectionError) as e:
+                last_exc = e
+                if attempt == _NETWORK_RETRIES - 1:
+                    break
+                delay = _NETWORK_BACKOFF[min(attempt, len(_NETWORK_BACKOFF) - 1)]
+                logger.warning("飞书请求网络异常(%s)，%.1fs 后第 %d 次重试: %s",
+                               method, delay, attempt + 2, e)
+                time.sleep(delay)
+            except requests.exceptions.RequestException as e:
+                raise FeishuBitableError(-1, f"网络异常: {e}") from e
+
+        if resp is None:
+            raise FeishuBitableError(-1, f"网络异常: {last_exc}") from last_exc
 
         try:
             data = resp.json()
@@ -262,6 +289,72 @@ class FeishuBitableClient:
             page_token = data.get("page_token")
             if not page_token:
                 break
+
+        return records
+
+    def search_records(
+        self,
+        table_id: str = "",
+        field_names: Optional[List[str]] = None,
+        filter_json: Optional[dict] = None,
+        page_size: int = 500,
+        max_records: int = 0,
+    ) -> List[dict]:
+        """轻量记录检索（`records/search`）—— 只取需要的字段
+
+        与 `list_records` 的区别：
+        - `list_records` 返回**全部字段**。若表里有附件字段（type=17），
+          每条记录都会带上 file_token / url / tmp_url，payload 极大。
+          实测「工人保险清单」2672 条 → list_records 约 27s；
+          而只取「姓名+证件号码」两个字段 → 500 条约 1.7s。
+        - `field_names` 返回的字段值是**富文本片段数组**：
+          `[{'text': '张三', 'type': 'text'}]`，调用方需自行拼接。
+
+        ⚠️ 2026-11-30 实测：本应用调用该接口的 `filter` 参数一律返回
+        `1254018 InvalidFilter`（无论用字段名还是 field_id、用 is 还是 contains），
+        因此**暂不支持服务端过滤**，只能全量拉取后在本地筛。
+
+        ⚠️ 分页 token 必须放在 **query 参数** `page_token` 里，
+        放进请求 body 会被服务端**静默忽略** → 永远返回第 1 页 → 死循环。
+        （实测 token 形如 base64("pageToken:500")）
+
+        Args:
+            field_names: 只要这些字段；None = 全部字段
+            filter_json: 服务端过滤条件（当前环境不可用，保留参数以便将来）
+            max_records: >0 时达到该数量即停止
+
+        Returns:
+            [{"record_id": "recXXX", "fields": {...}}, ...]
+        """
+        tid = table_id or self._table_id
+        records: List[dict] = []
+        page_token = None
+
+        while True:
+            body: Dict[str, object] = {"automatic_fields": False}
+            if field_names:
+                body["field_names"] = list(field_names)
+            if filter_json:
+                body["filter"] = filter_json
+
+            params = {"page_token": page_token} if page_token else None
+            data = self._request(
+                "POST",
+                f"/bitable/v1/apps/{self._app_token}/tables/{tid}/records/search",
+                json_body=body,
+                params=params,
+            )
+            records.extend(data.get("items") or [])
+
+            if max_records and len(records) >= max_records:
+                return records[:max_records]
+            if not data.get("has_more"):
+                break
+            next_token = data.get("page_token")
+            if not next_token or next_token == page_token:
+                # 防止服务端不推进分页导致死循环
+                break
+            page_token = next_token
 
         return records
 

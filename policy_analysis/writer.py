@@ -22,8 +22,15 @@ from .config import (
     BATCH_NO_FIELD,
     STATUS_FIELD,
 )
+from .file_lock import cross_process_lock, is_held
 
 logger = logging.getLogger(__name__)
+
+# 「工人保险清单」写锁名称（同时也是锁文件名 .lock_worker_insurance）
+WORKER_WRITE_LOCK = "worker_insurance"
+# 拿锁等待超时（秒）。批量导入会长时间持锁，watcher 等不到就跳过本轮，
+# 下一轮轮询（30s）自动重试 —— 绝不能因为等不到锁就把人重复建行。
+WRITE_LOCK_TIMEOUT = 300.0
 
 # 飞书瞬时错误码：偶发，重试即可
 #   1254045 FieldNameNotFound —— 实测批量 create 偶发，逐条重试必成功
@@ -124,6 +131,27 @@ def to_date_millis(raw: Any) -> Optional[int]:
     return int(dt.timestamp() * 1000)
 
 
+def text_value(raw: Any) -> str:
+    """把飞书字段值统一转成纯文本
+
+    `list_records` 返回的文本字段是普通字符串；
+    `records/search`（指定 field_names）返回的是**富文本片段数组**：
+        [{'text': '张三', 'type': 'text'}]
+    两种格式都要能读，否则同一条记录在两条代码路径上解析结果不同。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        parts = []
+        for seg in raw:
+            if isinstance(seg, dict):
+                parts.append(str(seg.get("text", "") or ""))
+            else:
+                parts.append(str(seg))
+        return "".join(parts).strip()
+    return str(raw).strip()
+
+
 class PolicyWriter:
     def __init__(self, client: Any):
         self._client = client
@@ -168,14 +196,55 @@ class PolicyWriter:
         insurance_company / overall_start_date / overall_end_date
 
         index: 可选的外部索引 {去重键: [record_id, ...]}。
-            ⚠️ 批量场景必须传入，否则每个文件都要拉一次全表（2482 条）建索引，
+            ⚠️ 批量场景必须传入，否则每个文件都要拉一次全表建索引，
             N 个文件 = N 次全表扫描。传入后会就地增量维护（新增记录也写回索引）。
+
+        ⚠️ **跨进程并发安全（2026-11-30 修复）**
+        本表会被「常驻监听」与「批量导入」两个进程同时写入。
+        两者各自的内存快照都可能过期 → 误判「此人不存在」→ 重复建行
+        （实测产生 83 组重复行）。
+        因此这里：
+          1. 先取**跨进程排他锁**（`worker_insurance`），把
+             「读索引 → 判定 → 写表」整段变成临界区；
+          2. 若外部传入的 index 是在**锁外**构建的旧快照，则在锁内重建，
+             避免用过期索引做「存在性判定」。
         """
         if not persons:
             return {"created": 0, "updated": 0}
 
-        existing = index if index is not None else self._build_existing_index()
+        # 记录进入函数时本进程是否已持有写锁：
+        #   True  → 调用方（如批量导入）已持锁并在锁内建好 index → 索引必然新鲜
+        #   False → 下面的 index 是锁外快照 → 必须在锁内重建
+        preheld = is_held(WORKER_WRITE_LOCK)
 
+        with cross_process_lock(WORKER_WRITE_LOCK, timeout=WRITE_LOCK_TIMEOUT) as acquired:
+            if not acquired:
+                logger.error("未获取到「工人保险清单」写锁，跳过本批人员回写")
+                return {"created": 0, "updated": 0, "error": "未获取到写锁"}
+
+            if index is None:
+                existing = self._build_existing_index()
+            elif preheld:
+                # 调用方已持锁 → 索引在锁内构建，不会被其他进程插队
+                existing = index
+            else:
+                # 外部索引可能是锁外快照 → 锁内重建，杜绝并发重复建行
+                logger.warning("检测到锁外构建的索引，锁内重建「工人保险清单」索引")
+                fresh = self._build_existing_index()
+                if index is not None:
+                    # 保持与调用方同一个对象，后续文件继续复用（省全表扫描）
+                    index.clear()
+                    index.update(fresh)
+                    existing = index
+                else:  # pragma: no cover
+                    existing = fresh
+
+            return self._write_persons_locked(persons, policy_info, existing, index)
+
+    def _write_persons_locked(self, persons: List[dict], policy_info: Dict[str, Any],
+                              existing: Dict[str, List[str]],
+                              index: Optional[Dict[str, List[str]]]) -> Dict[str, int]:
+        """临界区内的实际写入（调用方必须已持有写锁）"""
         to_create: List[tuple] = []   # (去重键, fields)
         to_update: List[dict] = []
         seen_keys = set()
@@ -258,18 +327,38 @@ class PolicyWriter:
         ⚠️ 同一(姓名|证件号)可能有多条历史行（不同保单周期各一行，实测有 32 组）。
         因此索引存**列表**而非单个 record_id —— 否则只会更新第一条，
         留下另一条半新半旧的数据（保单号/状态不一致）。
+
+        ⚠️ 2026-11-30 优化：改用 `records/search` 只取「姓名+证件号码」两列。
+        原 `list_records` 会把附件字段（type=17）的 file_token/url/tmp_url
+        一起拉回来，payload 巨大 —— 实测 2672 条要 27s，
+        轻量检索同表只要 ~10s（本机网络）。检索失败时自动回退 list_records。
         """
         index: Dict[str, List[str]] = {}
-        try:
-            records = self._client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
-        except Exception as e:
-            logger.exception("拉取工人保险清单全表失败（去重降级为全量新增）: %s", e)
-            return index
+        records = None
+
+        search = getattr(self._client, "search_records", None)
+        if callable(search):
+            try:
+                records = search(
+                    WORKER_INSURANCE_TABLE,
+                    field_names=["姓名", "证件号码"],
+                    page_size=500,
+                )
+            except Exception as e:
+                logger.warning("轻量检索失败，回退 list_records: %s", e)
+                records = None
+
+        if records is None:
+            try:
+                records = self._client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
+            except Exception as e:
+                logger.exception("拉取工人保险清单全表失败（去重降级为全量新增）: %s", e)
+                return index
 
         for r in records:
             f = r.get("fields") or {}
-            name = str(f.get("姓名", "") or "").strip()
-            id_no = str(f.get("证件号码", "") or "").strip()
+            name = text_value(f.get("姓名"))
+            id_no = text_value(f.get("证件号码"))
             key = self._dedup_key({"name": name, "id_number": id_no})
             if key:
                 index.setdefault(key, []).append(r["record_id"])
