@@ -1,19 +1,28 @@
 # -*- coding: utf-8 -*-
-"""工人保险清单 重复行清理（同一人多条历史行 → 保留一条）
+"""工人保险清单 重复行**审计**工具（默认只报告，不删数据）
 
 背景
 ----
-「工人保险清单」里同一个人（同一证件号）会出现多行：
+「工人保险清单」里同一个人（同一证件号）出现多行，有两类成因：
 
 1. **历史保单周期遗留** —— 每轮续期新增一行，旧行不删；
 2. **并发写表竞态（2026-11-30 实测 83 组）** —— 常驻监听与批量导入两个进程
    各自基于旧快照判定「此人不存在」→ 同时建行。
    根因已由 `policy_analysis.file_lock` 的跨进程写锁修复。
 
-两种重复在数据上表现相同（同一证件号多行），统一在此清理。
+⚠️ **2026-12-02 起，写入语义改为「纯新增，不替换」**
+业务上明确要求「允许一个人有多个保险数据」（多保单批次 / 多次增减保 / 不同保单周期），
+因此**同一人多行是正常业务形态，不再是脏数据**。
 
-处理策略
---------
+所以本工具的定位从「清理重复行」改为「**审计 + 按需人工确认后清理**」：
+
+- 默认 **dry-run，只打印报告**（同一人多行是预期的）；
+- 必须显式加 `--allow-merge` 才允许真正删除；
+- 加了 `--allow-merge` 时的语义仍然是「保留起始时间最新的一行，其余合并后删除」，
+  **这会破坏「一人多条」的业务形态**，执行前务必先用 dry-run 看清单。
+
+保留策略（`--allow-merge` 时生效）
+--------------------------------
 1. **按证件号码分组**（证件号为空时退化为按姓名分组）。
    ⚠️ 不能只按「姓名|证件号」：AI 偶发把姓名误填成表头词
    （实测 `51011219850711091X` 有一行姓名写成「居民身份」），
@@ -31,15 +40,16 @@
 
 5. **一致性校验**：若某组原本有「状态=正常」的行，而按规则保留的主行是
    「失效」，则该组不自动删除（标记 `conflict`），人工确认后再处理。
-   （实测 83 组中无此情况。）
 
-⚠️ 破坏性操作，默认 dry-run；`--apply` 才真删。
 执行前自动备份被删行的完整内容到 `_backup_dedup_workers.json`。
 
 用法::
 
-    python -m policy_analysis.dedup_workers --dry-run
-    python -m policy_analysis.dedup_workers --apply
+    # 只看报告（默认，强烈建议先跑这个）
+    python -m policy_analysis.dedup_workers
+
+    # ⚠️ 真删（会破坏「一人多条」业务形态，需人工确认清单后使用）
+    python -m policy_analysis.dedup_workers --allow-merge
 """
 
 import argparse
@@ -181,9 +191,10 @@ def plan_merge(keep: dict, others: list):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--apply", action="store_true")
+    ap = argparse.ArgumentParser(
+        description="工人保险清单 同一人多行审计（默认只报告；--allow-merge 才真删）")
+    ap.add_argument("--allow-merge", action="store_true",
+                    help="⚠️ 允许真正合并删除（破坏「一人多条」业务形态，需人工确认清单）")
     args = ap.parse_args()
 
     from insurance_agent.infrastructure.feishu_bitable_client import load_client_from_config
@@ -232,7 +243,7 @@ def main():
             "drop": [r["record_id"] for r in others],
         })
 
-    print("\n将保留 %d 条，删除 %d 条" % (len(kept_summary), len(to_delete)))
+    print("\n（若执行 --allow-merge）将保留 %d 条，删除 %d 条" % (len(kept_summary), len(to_delete)))
     if conflicts:
         print("⚠️ 状态冲突需人工确认，跳过 %d 组:" % len(conflicts))
         for c in conflicts[:10]:
@@ -253,8 +264,12 @@ def main():
     if len(to_delete) > 15:
         print("   ... 其余 %d 条" % (len(to_delete) - 15))
 
-    if not args.apply:
-        print("\n[dry-run] 未执行。加 --apply 执行。")
+    if not args.allow_merge:
+        print("\n[报告模式] 未做任何修改。")
+        print("  · 2026-12-02 起写入语义为「纯新增」，同一人多行是**正常业务形态**"
+              "（多保单批次 / 多次增减保 / 不同保单周期），默认不需要清理。")
+        print("  · 若确认这些多行确属脏数据（如 2026-11-30 并发竞态残留），"
+              "再执行：python -m policy_analysis.dedup_workers --allow-merge")
         return
     if conflicts:
         print("\n⚠️ 存在状态冲突组，已中止执行（先人工处理）。")

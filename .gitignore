@@ -85,3 +85,16 @@ _elevated_kill_result.json
 _backup_dedup_workers.json
 # 补全「保险单号」的回写备份：含保单号，勿提交
 _backup_fill_missing_policy_no.json
+# 保单分析监听（policy_analysis）运行时状态与日志：勿提交
+.policy_analysis_watchdog.lock
+policy_analysis.log
+policy_analysis_watchdog.log
+policy_analysis_processed.json
+policy_analysis_processed.json.tmp
+# 提权拉起与临时服务执行结果 / 日志
+_elevated_stage2.log
+_elevated_stage2_result.json
+_sys_stage2.log
+_sys_stage2_result.json
+# 重置失败条目的触发标记（一次性）
+_reset_failed.flag

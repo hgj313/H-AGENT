@@ -3,10 +3,12 @@
 
 1. 回写「保险单」表：保险单号、批单号（按 record_id 更新）
 2. 回写「工人保险清单」表：人员信息
-   - 去重键 = 姓名 + 证件号码
-   - 命中已有记录 → batch_update 替换
-   - 未命中 → batch_create 新增
+   - ⚠️ **一律新增，不替换**（2026-12-02 起）
+     同一个人允许有多行（多保单批次 / 多次增减保 / 不同保单周期）
+   - 批内去重：同一份保单内同一人只写一行
    - 状态 = 增保→正常，减保→失效
+   - 判断「当前是否正常参保」请用 `policy_analysis/worker_status.py`
+     （按证件号取起始时间最新的一条）
 """
 
 import logging
@@ -22,14 +24,15 @@ from .config import (
     BATCH_NO_FIELD,
     STATUS_FIELD,
 )
-from .file_lock import cross_process_lock, is_held
+from .file_lock import cross_process_lock
 
 logger = logging.getLogger(__name__)
 
 # 「工人保险清单」写锁名称（同时也是锁文件名 .lock_worker_insurance）
 WORKER_WRITE_LOCK = "worker_insurance"
-# 拿锁等待超时（秒）。批量导入会长时间持锁，watcher 等不到就跳过本轮，
-# 下一轮轮询（30s）自动重试 —— 绝不能因为等不到锁就把人重复建行。
+# 拿锁等待超时（秒）。写入语义改为「纯新增」后不再有「存在性判定」，
+# 但仍串行化写入以规避飞书侧冲突/限流。
+# watcher 等不到就跳过本轮，下一轮轮询（30s）自动重试。
 WRITE_LOCK_TIMEOUT = 300.0
 
 # 飞书瞬时错误码：偶发，重试即可
@@ -186,198 +189,94 @@ class PolicyWriter:
             logger.exception("回写保险单表失败 record_id=%s: %s", record_id, e)
             return False
 
-    # ==================== 工人保险清单表：人员回写（去重） ====================
+    # ==================== 工人保险清单表：人员回写（新增，不替换） ====================
 
-    def write_persons(self, persons: List[dict], policy_info: Dict[str, Any],
-                      index: Optional[Dict[str, List[str]]] = None) -> Dict[str, int]:
-        """回写人员清单，返回 {"created": n, "updated": n}
+    def write_persons(self, persons: List[dict],
+                     policy_info: Dict[str, Any]) -> Dict[str, int]:
+        """**新增**人员记录，返回 {"created": n, "updated": 0}
 
         policy_info 需含：main_policy_number / batch_policy_number / policy_type /
         insurance_company / overall_start_date / overall_end_date
 
-        index: 可选的外部索引 {去重键: [record_id, ...]}。
-            ⚠️ 批量场景必须传入，否则每个文件都要拉一次全表建索引，
-            N 个文件 = N 次全表扫描。传入后会就地增量维护（新增记录也写回索引）。
+        ⚠️ 语义变更（2026-12-02，用户明确要求）
+        ----------------------------------------
+        **旧逻辑**：按「姓名 + 证件号码」查表，命中就 `batch_update` 替换该人的旧行。
+        **新逻辑**：一律 `batch_create` 新增，**不查表、不替换**，
+        允许同一个人在「工人保险清单」表里有多条记录
+        （对应多个保单批次 / 多次增保减保 / 不同保单周期）。
 
-        ⚠️ **跨进程并发安全（2026-11-30 修复）**
-        本表会被「常驻监听」与「批量导入」两个进程同时写入。
-        两者各自的内存快照都可能过期 → 误判「此人不存在」→ 重复建行
-        （实测产生 83 组重复行）。
-        因此这里：
-          1. 先取**跨进程排他锁**（`worker_insurance`），把
-             「读索引 → 判定 → 写表」整段变成临界区；
-          2. 若外部传入的 index 是在**锁外**构建的旧快照，则在锁内重建，
-             避免用过期索引做「存在性判定」。
+        带来的变化：
+        - ✅ **不再需要全表扫描建索引** → 每批写入省 6~7s（2579 行实测）
+        - ✅ **「存在性判定」的竞态从根上消失** → 不再有并发重复行问题
+        - ✅ 不再依赖「锁内重建索引」这一易错逻辑
+        - ⚠️ 同一个人会有多行 → 判断「当前是否正常参保」必须按证件号取
+          **起始时间最新**的一条，见 `policy_analysis/worker_status.py`
+        - ⚠️ 幂等性改由上游保证：
+          · 常驻监听：按 record_id + 附件指纹，已处理的保单不会重复处理
+          · 批量导入：按上传日志 md5 去重 + 「附件名+字节数」回表查重
+          残留风险：上传日志落盘失败后重跑 → 同一保单的人员会翻倍
+
+        仍保留**跨进程排他锁**：虽然不再需要「存在性判定」，
+        但同一张表同时被两个进程写入时，并发 `batch_create` 可能触发
+        飞书侧的写入冲突/限流。锁让写入串行化，更稳且便于排查。
         """
         if not persons:
             return {"created": 0, "updated": 0}
 
-        # 记录进入函数时本进程是否已持有写锁：
-        #   True  → 调用方（如批量导入）已持锁并在锁内建好 index → 索引必然新鲜
-        #   False → 下面的 index 是锁外快照 → 必须在锁内重建
-        preheld = is_held(WORKER_WRITE_LOCK)
+        # 批内去重：同一份保单里同一个人只写一行
+        # ⚠️ 只在**批内**去重，不跨保单 —— 跨保单的同一人要各写一行
+        rows: List[dict] = []
+        seen_keys = set()
+        for p in persons:
+            key = self._batch_key(p)
+            if not key:
+                continue  # 姓名、证件号都为空 → 无法定位，跳过
+            if key in seen_keys:
+                continue  # 同一份保单内重复
+            seen_keys.add(key)
+            # ⚠️ 这里存**纯 fields**，不要包 {"fields": ...}：
+            #    下面 batch_create 还会再包一层，双重包装会变成
+            #    {"fields": {"fields": {...}}} → 飞书报 1254045 FieldNameNotFound
+            rows.append({"fields": self._build_person_fields(p, policy_info)})
+
+        if not rows:
+            return {"created": 0, "updated": 0}
 
         with cross_process_lock(WORKER_WRITE_LOCK, timeout=WRITE_LOCK_TIMEOUT) as acquired:
             if not acquired:
                 logger.error("未获取到「工人保险清单」写锁，跳过本批人员回写")
                 return {"created": 0, "updated": 0, "error": "未获取到写锁"}
-
-            if index is None:
-                existing = self._build_existing_index()
-            elif preheld:
-                # 调用方已持锁 → 索引在锁内构建，不会被其他进程插队
-                existing = index
-            else:
-                # 外部索引可能是锁外快照 → 锁内重建，杜绝并发重复建行
-                logger.warning("检测到锁外构建的索引，锁内重建「工人保险清单」索引")
-                fresh = self._build_existing_index()
-                if index is not None:
-                    # 保持与调用方同一个对象，后续文件继续复用（省全表扫描）
-                    index.clear()
-                    index.update(fresh)
-                    existing = index
-                else:  # pragma: no cover
-                    existing = fresh
-
-            return self._write_persons_locked(persons, policy_info, existing, index)
-
-    def _write_persons_locked(self, persons: List[dict], policy_info: Dict[str, Any],
-                              existing: Dict[str, List[str]],
-                              index: Optional[Dict[str, List[str]]]) -> Dict[str, int]:
-        """临界区内的实际写入（调用方必须已持有写锁）"""
-        to_create: List[tuple] = []   # (去重键, fields)
-        to_update: List[dict] = []
-        seen_keys = set()
-
-        for p in persons:
-            key = self._dedup_key(p)
-            if not key:
-                continue  # 姓名+证件号都为空，跳过
-            fields = self._build_person_fields(p, policy_info)
-
-            if key in existing:
-                if key in seen_keys:
-                    continue  # 同一批内重复（防重复新增）
-                # 同一人可能有多条历史行 → 全部替换，保持数据一致
-                for rid in existing[key]:
-                    to_update.append({"record_id": rid, "fields": fields})
-                if len(existing[key]) > 1:
-                    logger.info(
-                        "人员 %s 在表中已有 %d 条历史行，全部替换", key, len(existing[key])
-                    )
-            else:
-                if key in seen_keys:
-                    continue
-                # ⚠️ 这里存**纯 fields**，不要包 {"fields": ...}：
-                #    下面 batch_create 还会再包一层，双重包装会变成
-                #    {"fields": {"fields": {...}}} → 飞书报 1254045 FieldNameNotFound
-                to_create.append((key, fields))
-            seen_keys.add(key)
-
-        created = updated = 0
-        new_records = []
-        if to_create:
             try:
                 new_records = _batch_with_fallback(
                     self._client.batch_create,
-                    [{"fields": f} for _, f in to_create],
+                    rows,
                     WORKER_INSURANCE_TABLE,
                     "批量新增人员")
                 created = len(new_records)
             except Exception as e:
                 logger.exception("批量新增人员失败: %s", e)
                 created = -1   # -1 = 失败（区别于「确实 0 条」）
-        if to_update:
-            try:
-                updated = len(_batch_with_fallback(
-                    self._client.batch_update,
-                    to_update,
-                    WORKER_INSURANCE_TABLE,
-                    "批量更新人员"))
-            except Exception as e:
-                logger.exception("批量更新人员失败: %s", e)
-                updated = -1
 
-        # 增量维护索引：把本批**实际写入成功**的人员写回，供下一批复用
-        # （避免重复全表扫描）
-        #
-        # ⚠️ 绝不能对「创建失败」的 key 做 setdefault —— 那会让后续文件把
-        #    表里根本不存在的记录误判为「已存在」，转而去 update 一个
-        #    无效的 record_id，导致人员静默丢失。
-        if index is not None:
-            for (key, _), rec in zip(to_create, new_records or []):
-                rid = (rec.get("record_id") or rec.get("id")) if isinstance(rec, dict) else None
-                if rid:
-                    existing.setdefault(key, [])
-                    if rid not in existing[key]:
-                        existing[key].append(rid)
-            # 命中已有行（update）的 key 已在索引里，无需处理
-
-        logger.info("人员回写完成：新增 %d，替换 %d", created, updated)
-        stat = {"created": created, "updated": updated}
-        if created < 0 or updated < 0:
+        logger.info("人员回写完成（新增模式）：新增 %d，替换 0", created)
+        stat = {"created": created, "updated": 0}
+        if created < 0:
             stat["error"] = "写入失败（详见日志）"
         return stat
 
     # ==================== 内部工具 ====================
 
-    def _build_existing_index(self) -> Dict[str, List[str]]:
-        """拉取工人保险清单全表，建立 姓名|证件号 → [record_id, ...] 索引
-
-        ⚠️ 同一(姓名|证件号)可能有多条历史行（不同保单周期各一行，实测有 32 组）。
-        因此索引存**列表**而非单个 record_id —— 否则只会更新第一条，
-        留下另一条半新半旧的数据（保单号/状态不一致）。
-
-        ⚠️ 2026-11-30 优化：改用 `records/search` 只取「姓名+证件号码」两列。
-        原 `list_records` 会把附件字段（type=17）的 file_token/url/tmp_url
-        一起拉回来，payload 巨大 —— 实测 2672 条要 27s，
-        轻量检索同表只要 ~10s（本机网络）。检索失败时自动回退 list_records。
-        """
-        index: Dict[str, List[str]] = {}
-        records = None
-
-        search = getattr(self._client, "search_records", None)
-        if callable(search):
-            try:
-                records = search(
-                    WORKER_INSURANCE_TABLE,
-                    field_names=["姓名", "证件号码"],
-                    page_size=500,
-                )
-            except Exception as e:
-                logger.warning("轻量检索失败，回退 list_records: %s", e)
-                records = None
-
-        if records is None:
-            try:
-                records = self._client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
-            except Exception as e:
-                logger.exception("拉取工人保险清单全表失败（去重降级为全量新增）: %s", e)
-                return index
-
-        for r in records:
-            f = r.get("fields") or {}
-            name = text_value(f.get("姓名"))
-            id_no = text_value(f.get("证件号码"))
-            key = self._dedup_key({"name": name, "id_number": id_no})
-            if key:
-                index.setdefault(key, []).append(r["record_id"])
-
-        multi = {k: v for k, v in index.items() if len(v) > 1}
-        logger.info(
-            "工人保险清单去重索引：%d 个键（其中 %d 个键对应多条历史行）",
-            len(index), len(multi),
-        )
-        return index
-
     @staticmethod
-    def _dedup_key(p: dict) -> str:
-        """去重键：姓名 + 证件号码；证件号为空则仅姓名"""
-        name = str(p.get("name", "") or "").strip()
+    def _batch_key(p: dict) -> str:
+        """**批内**去重键：优先证件号码，缺失时退回姓名
+
+        ⚠️ 只用于「同一份保单内」去重，**不跨保单** ——
+        跨保单的同一个人必须各写一行（业务要求：允许一人多条保险数据）。
+        """
         id_no = str(p.get("id_number", "") or "").strip()
-        if not name and not id_no:
-            return ""
-        return f"{name}|{id_no}"
+        if id_no:
+            return "id:" + id_no
+        name = str(p.get("name", "") or "").strip()
+        return ("name:" + name) if name else ""
 
     @staticmethod
     def _build_person_fields(p: dict, policy_info: Dict[str, Any]) -> Dict[str, Any]:

@@ -528,7 +528,7 @@ class AIAnalyzer:
 
         # 主保单号
         if reg_main and reg_main != result["main_policy_number"]:
-            if self._is_prefix_related(reg_main, result["main_policy_number"]):
+            if AIAnalyzer._is_prefix_related(reg_main, result["main_policy_number"]):
                 # 规则值是 AI 值的真前缀（或反之）→ 说明只是批改序号被截断，
                 # 取更完整（更长）的那个，规则不覆盖 AI
                 keep = max(reg_main, result["main_policy_number"], key=len)
@@ -543,7 +543,7 @@ class AIAnalyzer:
                 result["main_policy_number"] = reg_main
         # 批单号
         if reg_batch and reg_batch != result["batch_policy_number"]:
-            if self._is_prefix_related(reg_batch, result["batch_policy_number"]):
+            if AIAnalyzer._is_prefix_related(reg_batch, result["batch_policy_number"]):
                 keep = max(reg_batch, result["batch_policy_number"], key=len)
                 result["warnings"].append(
                     f"批单号 AI={result['batch_policy_number']} 与规则={reg_batch} 互为前缀，保留完整值 {keep}"

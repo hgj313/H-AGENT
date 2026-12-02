@@ -303,8 +303,6 @@ def stage_upload(missing: List[dict], cache: Dict[str, Any],
                  force_persons: bool = False) -> Dict[str, Any]:
     from .feishu_uploader import AttachmentUploader
     from .writer import PolicyWriter, _batch_with_fallback
-    from .file_lock import cross_process_lock
-    from .writer import WORKER_WRITE_LOCK
 
     client = _client()
     uploader = AttachmentUploader(client)
@@ -338,112 +336,36 @@ def stage_upload(missing: List[dict], cache: Dict[str, Any],
     att_index = _build_attachment_index(client)
     logger.info("附件索引键数: %d", len(att_index))
 
-    # ⚠️ 跨进程写锁（2026-11-30）
-    #   「工人保险清单」会被本进程与常驻监听同时写。若不加锁，
-    #   两边各自的内存快照都可能过期 → 误判「此人不存在」→ 重复建行
-    #   （实测 83 组重复行）。整批持锁可保证索引在整个批次内始终新鲜。
-    with cross_process_lock(WORKER_WRITE_LOCK, timeout=1800.0) as acquired:
-        if not acquired:
-            raise RuntimeError("未获取到「工人保险清单」写锁，批量导入中止（避免重复建行）")
+    # ⚠️ 写入语义（2026-12-02）：「工人保险清单」改为**纯新增，不替换**
+    #   → 不再需要全表去重索引（省 6~7s/批），也不再存在「存在性判定」竞态
+    #     （2026-11-30 曾因两进程各自快照过期产生 83 组重复行，现已从根上消除）。
+    #   → 跨进程写锁改由 `writer.write_persons()` **逐文件自取**（内部加锁），
+    #     不再整批持有 —— 附件上传耗时最长，持有整批锁会长时间阻塞常驻监听。
+    #   ⚠️ 幂等性由本模块自己保证：UPLOAD_LOG 的 md5 + 「附件名+字节数」回表查重。
 
-        # 人员去重索引：整个批次复用一份，避免每个文件都全表扫描（2482 条 × N）
-        logger.info("构建工人保险清单去重索引 ...")
-        person_index = writer._build_existing_index()
-        logger.info("索引键数: %d", len(person_index))
+    for i, f in enumerate(missing, 1):
+        md5 = f["md5"]
+        rec = files.get(md5)
+        if not rec or rec.get("status") != "ok":
+            logger.info("[%d/%d] 跳过（分析未通过）%s", i, len(missing), f["name"])
+            continue
 
-        for i, f in enumerate(missing, 1):
-            md5 = f["md5"]
-            rec = files.get(md5)
-            if not rec or rec.get("status") != "ok":
-                logger.info("[%d/%d] 跳过（分析未通过）%s", i, len(missing), f["name"])
-                continue
+        result = rec["result"]
+        persons = result.get("persons") or []
 
-            result = rec["result"]
-            persons = result.get("persons") or []
-
-            # --- 情形 A：附件+记录已建过，只重试人员回写 ---
-            if md5 in done:
-                prev_p = log["persons"].get(f["name"]) or {}
-                # write_persons 内部会吞掉写入异常并返回 0/0，
-                # 因此「有人员但统计为 0」同样视为失败，需要重试
-                prev_ok = (isinstance(prev_p, dict)
-                           and not prev_p.get("error")
-                           and (prev_p.get("created", 0) or prev_p.get("updated", 0)))
-                if persons and (force_persons or not prev_ok):
-                    logger.info("[%d/%d] %s人员回写 %s", i, len(missing),
-                                "强制" if force_persons else "重试", f["name"])
-                    try:
-                        stat = writer.write_persons(persons, result, index=person_index)
-                        log["persons"][f["name"]] = stat
-                        logger.info("        人员回写: %s", stat)
-                    except Exception as e:
-                        logger.exception("人员回写失败 %s", f["name"])
-                        log["persons"][f["name"]] = {"error": repr(e)}
-                    with open(UPLOAD_LOG, "w", encoding="utf-8") as fo:
-                        json.dump(log, fo, ensure_ascii=False, indent=2)
-                else:
-                    logger.info("[%d/%d] 已上传，跳过 %s", i, len(missing), f["name"])
-                continue
-
-            # --- 情形 B：首次上传 ---
-            # 0) 附件幂等自愈：日志丢失但表里已有同名同尺寸附件 → 复用已有记录
-            local_size = os.path.getsize(f["path"]) if os.path.exists(f["path"]) else 0
-            existing = att_index.get((f["name"], local_size))
-            token = ""
-            if existing:
-                record_id, token = existing[0], (existing[1] or "")
-                logger.info("[%d/%d] ⚠ 表内已存在同名同尺寸附件，复用记录 %s（不重复创建）",
-                            i, len(missing), record_id)
-            else:
-                # 1) 上传附件
+        # --- 情形 A：附件+记录已建过，只重试人员回写 ---
+        if md5 in done:
+            prev_p = log["persons"].get(f["name"]) or {}
+            # write_persons 内部会吞掉写入异常并返回 0/0，
+            # 因此「有人员但统计为 0」同样视为失败，需要重试
+            prev_ok = (isinstance(prev_p, dict)
+                       and not prev_p.get("error")
+                       and (prev_p.get("created", 0) or prev_p.get("updated", 0)))
+            if persons and (force_persons or not prev_ok):
+                logger.info("[%d/%d] %s人员回写 %s", i, len(missing),
+                            "强制" if force_persons else "重试", f["name"])
                 try:
-                    token = uploader.upload(f["path"], file_name=f["name"])
-                except Exception as e:
-                    logger.exception("上传失败 %s", f["name"])
-                    log["failed"].append({"md5": md5, "name": f["name"], "error": repr(e)})
-                    continue
-
-                # 2) 新建记录（附件 + 号 + 上传日期）
-                fields: Dict[str, Any] = {
-                    F_ATTACHMENT: [{"file_token": token}],
-                    F_UPLOAD_DATE: int(time.time() * 1000),
-                }
-                if result.get("main_policy_number"):
-                    fields[F_POLICY_NO] = result["main_policy_number"]
-                if result.get("batch_policy_number"):
-                    fields[F_BATCH_NO] = result["batch_policy_number"]
-                try:
-                    created = _batch_with_fallback(
-                        client.batch_create,
-                        [{"fields": fields}],
-                        INSURANCE_POLICY_TABLE,
-                        "建「保险单」记录")
-                    record_id = (created[0].get("record_id") or created[0].get("id")) if created else ""
-                except Exception as e:
-                    logger.exception("建记录失败 %s", f["name"])
-                    log["failed"].append({"md5": md5, "name": f["name"], "error": repr(e)})
-                    continue
-                # 新建的记录加入幂等索引，避免同批次内后续文件撞车
-                if local_size:
-                    att_index[(f["name"], local_size)] = (record_id, token)
-            logger.info("[%d/%d] ✓ %s 记录=%s 主=%s 批=%s", i, len(missing),
-                        f["name"], record_id, result.get("main_policy_number"),
-                        result.get("batch_policy_number"))
-
-            log["uploaded"].append({
-                "md5": md5, "name": f["name"], "file_token": token,
-                "record_id": record_id,
-                "main_policy_number": result.get("main_policy_number"),
-                "batch_policy_number": result.get("batch_policy_number"),
-                "persons": len(persons), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            })
-            with open(UPLOAD_LOG, "w", encoding="utf-8") as fo:
-                json.dump(log, fo, ensure_ascii=False, indent=2)
-
-            # 3) 人员回写「工人保险清单」
-            if persons:
-                try:
-                    stat = writer.write_persons(persons, result, index=person_index)
+                    stat = writer.write_persons(persons, result)
                     log["persons"][f["name"]] = stat
                     logger.info("        人员回写: %s", stat)
                 except Exception as e:
@@ -451,6 +373,76 @@ def stage_upload(missing: List[dict], cache: Dict[str, Any],
                     log["persons"][f["name"]] = {"error": repr(e)}
                 with open(UPLOAD_LOG, "w", encoding="utf-8") as fo:
                     json.dump(log, fo, ensure_ascii=False, indent=2)
+            else:
+                logger.info("[%d/%d] 已上传，跳过 %s", i, len(missing), f["name"])
+            continue
+
+        # --- 情形 B：首次上传 ---
+        # 0) 附件幂等自愈：日志丢失但表里已有同名同尺寸附件 → 复用已有记录
+        local_size = os.path.getsize(f["path"]) if os.path.exists(f["path"]) else 0
+        existing = att_index.get((f["name"], local_size))
+        token = ""
+        if existing:
+            record_id, token = existing[0], (existing[1] or "")
+            logger.info("[%d/%d] ⚠ 表内已存在同名同尺寸附件，复用记录 %s（不重复创建）",
+                        i, len(missing), record_id)
+        else:
+            # 1) 上传附件
+            try:
+                token = uploader.upload(f["path"], file_name=f["name"])
+            except Exception as e:
+                logger.exception("上传失败 %s", f["name"])
+                log["failed"].append({"md5": md5, "name": f["name"], "error": repr(e)})
+                continue
+
+            # 2) 新建记录（附件 + 号 + 上传日期）
+            fields: Dict[str, Any] = {
+                F_ATTACHMENT: [{"file_token": token}],
+                F_UPLOAD_DATE: int(time.time() * 1000),
+            }
+            if result.get("main_policy_number"):
+                fields[F_POLICY_NO] = result["main_policy_number"]
+            if result.get("batch_policy_number"):
+                fields[F_BATCH_NO] = result["batch_policy_number"]
+            try:
+                created = _batch_with_fallback(
+                    client.batch_create,
+                    [{"fields": fields}],
+                    INSURANCE_POLICY_TABLE,
+                    "建「保险单」记录")
+                record_id = (created[0].get("record_id") or created[0].get("id")) if created else ""
+            except Exception as e:
+                logger.exception("建记录失败 %s", f["name"])
+                log["failed"].append({"md5": md5, "name": f["name"], "error": repr(e)})
+                continue
+            # 新建的记录加入幂等索引，避免同批次内后续文件撞车
+            if local_size:
+                att_index[(f["name"], local_size)] = (record_id, token)
+        logger.info("[%d/%d] ✓ %s 记录=%s 主=%s 批=%s", i, len(missing),
+                    f["name"], record_id, result.get("main_policy_number"),
+                    result.get("batch_policy_number"))
+
+        log["uploaded"].append({
+            "md5": md5, "name": f["name"], "file_token": token,
+            "record_id": record_id,
+            "main_policy_number": result.get("main_policy_number"),
+            "batch_policy_number": result.get("batch_policy_number"),
+            "persons": len(persons), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        with open(UPLOAD_LOG, "w", encoding="utf-8") as fo:
+            json.dump(log, fo, ensure_ascii=False, indent=2)
+
+        # 3) 人员回写「工人保险清单」
+        if persons:
+            try:
+                stat = writer.write_persons(persons, result)
+                log["persons"][f["name"]] = stat
+                logger.info("        人员回写: %s", stat)
+            except Exception as e:
+                logger.exception("人员回写失败 %s", f["name"])
+                log["persons"][f["name"]] = {"error": repr(e)}
+            with open(UPLOAD_LOG, "w", encoding="utf-8") as fo:
+                json.dump(log, fo, ensure_ascii=False, indent=2)
 
     logger.info("上传完成: 成功 %d，失败 %d", len(log["uploaded"]), len(log["failed"]))
     pfail = [n for n, v in log["persons"].items() if isinstance(v, dict) and v.get("error")]
@@ -475,7 +467,9 @@ def main():
     ap.add_argument("--redo", action="store_true", help="强制重算分析（规则/prompt 修完后用）")
     ap.add_argument("--filter", default="", help="只处理文件名包含该子串的文件")
     ap.add_argument("--force-persons", action="store_true",
-                    help="强制重写所有人员（修复过 create 缺陷后需要补写）")
+                    help="强制重写所有人员。⚠️ 2026-12-02 起写入语义为「纯新增」，"
+                         "重写会给同一个人**再新增一行**（业务允许一人多条），"
+                         "仅在确认上次写入缺失时使用")
     args = ap.parse_args()
 
     _setup_logging()

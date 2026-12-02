@@ -25,6 +25,15 @@
         index = writer._build_existing_index()   # 锁内读，必然新鲜
         writer.write_persons(..., index=index)    # 锁内写
 
+⚠️ **2026-12-02 起写入语义已改为「纯新增」**
+`write_persons()` 不再查表、不再替换，一律 `batch_create` →
+「存在性判定」的竞态**从根上消失**，不再需要全表索引。
+本锁**仍然保留**：同一张表并发写入时，锁能让 `batch_create` 串行化，
+规避飞书侧写入冲突/限流，也便于排查。
+
+    # 现在的写法（write_persons 内部自取锁）
+    writer.write_persons(persons, policy_info)
+
 特性
 ----
 - **进程内可重入**：同一进程嵌套获取同一把锁不会自锁（用 `_HELD` 深度计数）。
