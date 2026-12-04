@@ -20,6 +20,16 @@ WORKER_INSURANCE_TABLE = "tblJssCBnglzleHO"    # 工人保险清单（人员信�
 ATTACHMENT_FIELD = "保单"        # 附件字段
 POLICY_NO_FIELD = "保险单号"      # 回写：保险单号
 BATCH_NO_FIELD = "批单号"         # 回写：批单号
+# 2026-12-04 用户新增的三字段（保单类型为**单选**，选项 = 保单 / 批单）
+POLICY_TYPE_FIELD = "保单类型"    # 回写：单选，值取 POLICY_TYPE_OPTION_MAIN / _BATCH
+POLICY_START_FIELD = "起始时间"   # 回写：日期型（type=5），须传 13 位毫秒 int
+POLICY_END_FIELD = "起止时间"     # 回写：日期型（type=5），须传 13 位毫秒 int
+
+# 「保险单」表「保单类型」单选字段的**合法选项值**（与「工人保险清单」的文本值不同！）
+#   保险单表      → "保单" / "批单"
+#   工人保险清单表 → "主保单" / "批单"（文本字段 type=1）
+POLICY_TYPE_OPTION_MAIN = "保单"
+POLICY_TYPE_OPTION_BATCH = "批单"
 
 # 「工人保险清单」表字段 → 提取结果字段
 WORKER_FIELD_MAP = {

@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """回写器：把 AI 分析结果写回飞书
 
-1. 回写「保险单」表：保险单号、批单号（按 record_id 更新）
+1. 回写「保险单」表：保险单号、批单号、**保单类型、起始时间、起止时间**（按 record_id 更新）
+   - 「保单类型」是单选字段，选项只有 `保单` / `批单`
+   - 「起始时间」「起止时间」是日期型字段，须传 13 位毫秒 int
 2. 回写「工人保险清单」表：人员信息
    - ⚠️ **一律新增，不替换**（2026-12-02 起）
      同一个人允许有多行（多保单批次 / 多次增减保 / 不同保单周期）
@@ -22,6 +24,11 @@ from .config import (
     WORKER_INSURANCE_TABLE,
     POLICY_NO_FIELD,
     BATCH_NO_FIELD,
+    POLICY_TYPE_FIELD,
+    POLICY_START_FIELD,
+    POLICY_END_FIELD,
+    POLICY_TYPE_OPTION_MAIN,
+    POLICY_TYPE_OPTION_BATCH,
     STATUS_FIELD,
 )
 from .file_lock import cross_process_lock
@@ -159,22 +166,43 @@ class PolicyWriter:
     def __init__(self, client: Any):
         self._client = client
 
-    # ==================== 保险单表：保单号/批单号回写 ====================
+    # ==================== 保险单表：保单号/批单号/类型/期间 回写 ====================
 
     def write_policy_numbers(
         self,
         record_id: str,
         main_policy_number: str,
         batch_policy_number: str,
+        policy_type: str = "",
+        start_date: Any = "",
+        end_date: Any = "",
     ) -> bool:
-        """回写「保险单」表的保险单号 / 批单号字段（仅写非空）"""
+        """回写「保险单」表的保单号 / 批单号 / 保单类型 / 起始时间 / 起止时间
+
+        2026-12-04 新增三字段（用户手动加的）：
+        - 「保单类型」是**单选**字段，合法选项只有 `保单` / `批单`
+          （⚠️ 与「工人保险清单」的文本值 `主保单` / `批单` 不同，别搞混）
+        - 「起始时间」「起止时间」是**日期型**（type=5），必须传 13 位毫秒 int
+        """
         fields: Dict[str, Any] = {}
         if main_policy_number:
             fields[POLICY_NO_FIELD] = main_policy_number
         if batch_policy_number:
             fields[BATCH_NO_FIELD] = batch_policy_number
+
+        option = self._policy_type_option(policy_type, batch_policy_number)
+        if option:
+            fields[POLICY_TYPE_FIELD] = option
+
+        start_ms = to_date_millis(start_date)
+        if start_ms is not None:
+            fields[POLICY_START_FIELD] = start_ms
+        end_ms = to_date_millis(end_date)
+        if end_ms is not None:
+            fields[POLICY_END_FIELD] = end_ms
+
         if not fields:
-            logger.info("保单号/批单号均为空，跳过回写 record_id=%s", record_id)
+            logger.info("保单号/批单号/期间均为空，跳过回写 record_id=%s", record_id)
             return False
 
         try:
@@ -182,12 +210,32 @@ class PolicyWriter:
                 self._client.batch_update,
                 [{"record_id": record_id, "fields": fields}],
                 INSURANCE_POLICY_TABLE,
-                "回写保险单号/批单号")
+                "回写保险单号/批单号/期间")
             logger.info("已回写保险单表 record_id=%s fields=%s", record_id, fields)
             return True
         except Exception as e:
             logger.exception("回写保险单表失败 record_id=%s: %s", record_id, e)
             return False
+
+    @staticmethod
+    def _policy_type_option(policy_type: str, batch_policy_number: str = "") -> str:
+        """把内部保单类型映射为「保险单」表单选字段的合法选项值
+
+        内部类型（AI 提取）："主保单" / "批单"
+        表内单选选项      ："保单"   / "批单"
+
+        ⚠️ 「工人保险清单」的「保单类型」是**文本**字段，用 "主保单" / "批单"，
+           两张表口径不同，勿混用。
+        """
+        t = str(policy_type or "").strip()
+        if t in ("批单", "endorsement", "batch"):
+            return POLICY_TYPE_OPTION_BATCH
+        if t in ("主保单", "保单", "main", "policy"):
+            return POLICY_TYPE_OPTION_MAIN
+        # 类型缺失时按「有没有批单号」兜底
+        if batch_policy_number:
+            return POLICY_TYPE_OPTION_BATCH
+        return ""
 
     # ==================== 工人保险清单表：人员回写（新增，不替换） ====================
 
@@ -280,9 +328,22 @@ class PolicyWriter:
 
     @staticmethod
     def _build_person_fields(p: dict, policy_info: Dict[str, Any]) -> Dict[str, Any]:
-        """组装飞书「工人保险清单」表的字段（人员级 + 保单级）"""
-        # 起始/终止时间：人员级优先，缺省用保单级保险期间兜底
-        start = p.get("start_date") or policy_info.get("overall_start_date", "")
+        """组装飞书「工人保险清单」表的字段（人员级 + 保单级）
+
+        起始/终止时间的取值层级（2026-12-04 批单口径）
+        ----------------------------------------------
+        起始时间 = 人员级起始 > **批单生效日期** > 保险期间起始
+        终止时间 = 人员级终止 > 保险期间终止
+
+        ⚠️ **批单场景下刻意用「批单生效日期」而不是主保单起保日**：
+           批单里新增的人员，其实际参保起始日 = 批单生效日（如 2026-12-02），
+           而主保单起保日（如 2026-11-29）是整张保单的起保日，
+           两者相差几天，用后者会高估该员工的参保天数。
+           止期则必须取主保单的保险期间终止日（批单本身不写止期）。
+        """
+        start = (p.get("start_date")
+                 or policy_info.get("batch_effective_date")
+                 or policy_info.get("overall_start_date", ""))
         end = p.get("end_date") or policy_info.get("overall_end_date", "")
 
         fields = {
@@ -298,6 +359,7 @@ class PolicyWriter:
             "起止时间": to_date_millis(end),
             "岗位名称": p.get("job_title", ""),
             "保险公司": policy_info.get("insurance_company", ""),
+            # ⚠️ 本表「保单类型」是**文本**字段（type=1），值用 "主保单" / "批单"
             "保单类型": policy_info.get("policy_type", ""),
             "保单号": policy_info.get("main_policy_number", ""),
             "批单号": policy_info.get("batch_policy_number", ""),

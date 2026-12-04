@@ -33,6 +33,7 @@ _OUTPUT_SCHEMA = """{
   "insurance_company": "保险公司名称",
   "overall_start_date": "保险期间起始日期 YYYY-MM-DD，找不到填空",
   "overall_end_date": "保险期间终止日期 YYYY-MM-DD，找不到填空",
+  "batch_effective_date": "批单生效日期 YYYY-MM-DD（仅批单有；主保单填空）",
   "persons": [
     {
       "name": "姓名",
@@ -65,7 +66,10 @@ _TEXT_PROMPT = """以下是保险单 PDF 的全文文本内容，请分析提取
    - 批单：正文出现「增加/新增/批增/增员/替换为」的人员为「增保」；
      出现「减少/删除/批减/注销/退保/离职」的人员为「减保」。
 4. 身份证号必须原样识别，禁止脱敏、禁止用 * 替换任何位。
-5. 找不到的字段一律填空字符串 ""，不要猜测、不要编造。
+5. **批单生效日期**（batch_effective_date）：批单上常有「批单生效日期」「生效日期」
+   标签，形如「自2026年12月02日零时起生效」→ 填 2026-12-02。
+   主保单没有这个字段，填空字符串 ""。
+6. 找不到的字段一律填空字符串 ""，不要猜测、不要编造。
 
 只返回 JSON（结构如下），不要输出任何解释文字：
 """ + _OUTPUT_SCHEMA + """
@@ -91,8 +95,11 @@ _VISUAL_PROMPT = """这是保险单 PDF 的页面图片，请分析提取保单�
    - 批单：正文出现「增加/新增/批增/增员/替换为」的人员为「增保」；
      出现「减少/删除/批减/注销/退保/离职」的人员为「减保」。
 4. 身份证号必须原样识别，禁止脱敏、禁止用 * 替换任何位。
-5. 找不到的字段一律填空字符串 ""，不要猜测、不要编造。
-6. 保单号数字很长，请逐位抄写，注意 0 不要多写也不要漏写。
+5. **批单生效日期**（batch_effective_date）：批单上常有「批单生效日期」「生效日期」
+   标签，形如「自2026年12月02日零时起生效」→ 填 2026-12-02。
+   主保单没有这个字段，填空字符串 ""。
+6. 找不到的字段一律填空字符串 ""，不要猜测、不要编造。
+7. 保单号数字很长，请逐位抄写，注意 0 不要多写也不要漏写。
 
 只返回 JSON（结构如下），不要输出任何解释文字：
 """ + _OUTPUT_SCHEMA
@@ -133,7 +140,10 @@ _META_PROMPT = """以下是保险单 PDF 的全文文本，请只提取保单的
    请结合文件名与号码号段特征判断哪个是主保单号、哪个是批单号。
 3. 批单号可能带批改序号后缀（如 XXX-004、XXX-112），请**逐字完整抄写**，不要截断。
 4. 找不到的字段一律填空字符串 ""，不要猜测、不要编造。
-5. 请额外给出 "persons_total"：正文中出现的被保险人员总条数（从「投保员工人数」「雇员清单」等处读，读不到填空）。
+5. **批单生效日期**（batch_effective_date）：批单上常有「批单生效日期」「生效日期」
+   标签，形如「自2026年12月02日零时起生效」→ 填 2026-12-02。
+   主保单没有这个字段，填空字符串 ""。
+6. 请额外给出 "persons_total"：正文中出现的被保险人员总条数（从「投保员工人数」「雇员清单」等处读，读不到填空）。
 
 只返回 JSON（结构如下），不要输出任何解释文字：
 {
@@ -143,6 +153,7 @@ _META_PROMPT = """以下是保险单 PDF 的全文文本，请只提取保单的
   "insurance_company": "保险公司名称",
   "overall_start_date": "保险期间起始日期 YYYY-MM-DD",
   "overall_end_date": "保险期间终止日期 YYYY-MM-DD",
+  "batch_effective_date": "批单生效日期 YYYY-MM-DD（仅批单有；主保单填空）",
   "persons_total": 0
 }
 
@@ -169,6 +180,18 @@ _PERSON_EST_THRESHOLD = 60
 # 身份证号正则（用于粗估人员条数）
 _ID_CARD_RE = re.compile(
     r"[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
+)
+
+# 批单生效日期正则（AI 漏提取时的兜底）
+#   典型文本：「批单生效日期 自2026年12月02日零时起生效」
+# ⚠️ 这里只用于**日期元信息**，人员信息依旧纯 AI 不走正则（见模块文档）。
+_ENDORSEMENT_DATE_CN_RE = re.compile(
+    r"(?:批单生效日期|批改生效日期|保单生效日期|生效日期)\s*[：:]?\s*(?:自)?\s*"
+    r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日"
+)
+_ENDORSEMENT_DATE_ISO_RE = re.compile(
+    r"(?:批单生效日期|批改生效日期|保单生效日期|生效日期)\s*[：:]?\s*(?:自)?\s*"
+    r"(\d{4})-(\d{1,2})-(\d{1,2})"
 )
 
 
@@ -205,6 +228,7 @@ class AIAnalyzer:
               "insurance_company": str,
               "overall_start_date": str,
               "overall_end_date": str,
+              "batch_effective_date": str,  # 批单生效日期（主保单为空）
               "persons": [dict],           # 已含 status（正常/失效）与 modification_type
               "warnings": [str],
               "method": "text" | "vision",
@@ -257,6 +281,7 @@ class AIAnalyzer:
             "insurance_company": str(parsed.get("insurance_company", "") or "").strip(),
             "overall_start_date": str(parsed.get("overall_start_date", "") or "").strip(),
             "overall_end_date": str(parsed.get("overall_end_date", "") or "").strip(),
+            "batch_effective_date": str(parsed.get("batch_effective_date", "") or "").strip(),
             "persons": self._normalize_persons(parsed.get("persons")),
             "warnings": [],
             "method": method,
@@ -274,6 +299,9 @@ class AIAnalyzer:
 
         # 保单号 / 批单号 正则交叉校验（仅限号字段；扫描件无文字层，只能靠文件名）
         self._number_crosscheck(result, all_text, file_name, is_scanned)
+
+        # 批单生效日期兜底（AI 未给出时从正文正则提取）
+        self._endorsement_date_fallback(result, all_text)
 
         # 状态映射
         self._map_status(result)
@@ -321,11 +349,13 @@ class AIAnalyzer:
             "insurance_company": str(meta.get("insurance_company", "") or "").strip(),
             "overall_start_date": str(meta.get("overall_start_date", "") or "").strip(),
             "overall_end_date": str(meta.get("overall_end_date", "") or "").strip(),
+            "batch_effective_date": str(meta.get("batch_effective_date", "") or "").strip(),
             "persons": persons,
             "warnings": [f"大清单文件，采用 元信息+分块 路径提取（{len(persons)} 人）"],
             "method": "text-chunked",
         }
         self._number_crosscheck(result, all_text, file_name, False)
+        self._endorsement_date_fallback(result, all_text)
         self._map_status(result)
         return result
 
@@ -592,6 +622,44 @@ class AIAnalyzer:
             return False
         return a.startswith(b) or b.startswith(a)
 
+    # ==================== 批单生效日期（兜底） ====================
+
+    @staticmethod
+    def _extract_endorsement_date(text: str) -> str:
+        """从正文正则提取批单生效日期 → 'YYYY-MM-DD'
+
+        典型文本：「批单生效日期 自2026年12月02日零时起生效」
+        找不到返回 ""。
+        """
+        if not text:
+            return ""
+        m = _ENDORSEMENT_DATE_CN_RE.search(text)
+        if not m:
+            m = _ENDORSEMENT_DATE_ISO_RE.search(text)
+        if not m:
+            return ""
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            return "%04d-%02d-%02d" % (y, mo, d)
+        except (ValueError, IndexError):
+            return ""
+
+    @staticmethod
+    def _endorsement_date_fallback(result: dict, all_text: str) -> None:
+        """AI 未给出批单生效日期时，用正文正则兜底
+
+        ⚠️ 仅补 `batch_effective_date` 这一个**日期元信息**，
+           人员信息依旧纯 AI（模块文档约定）。
+        """
+        if result.get("batch_effective_date"):
+            return
+        if result.get("policy_type") != "批单":
+            return
+        found = AIAnalyzer._extract_endorsement_date(all_text)
+        if found:
+            result["batch_effective_date"] = found
+            result["warnings"].append("批单生效日期由正文正则兜底提取: %s" % found)
+
     # ==================== 状态映射 ====================
 
     @staticmethod
@@ -609,6 +677,7 @@ class AIAnalyzer:
             "insurance_company": "",
             "overall_start_date": "",
             "overall_end_date": "",
+            "batch_effective_date": "",
             "persons": [],
             "warnings": [msg],
             "method": "error",

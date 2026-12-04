@@ -3,12 +3,18 @@
 
 每 POLL_INTERVAL 秒拉取「保险单」表，发现「保险单号为空」且有 PDF 附件的记录时：
     下载附件 → AI 分析（MiniMax 纯 AI + 保单号正则交叉校验）
-             → 回写「保险单」表（保险单号/批单号）+「工人保险清单」表（人员，去重）
+             → 补齐保险期间（批单 → 用保单号查主保单的起止时间）
+             → 回写「保险单」表（保险单号/批单号/保单类型/起始时间/起止时间）
+             → 回写「工人保险清单」表（人员，纯新增）
 
 关键设计：
 1. 「保险单号是否为空」是天然的「是否已处理」标记 —— 已填则跳过，不重复分析。
 2. 状态文件记录失败重试次数，连续失败 MAX_ATTEMPTS 次后放弃并告警，防无限重试。
 3. 不补历史：已填保险单号的历史记录一律跳过。
+4. **批单补期间**（2026-12-04）：批单 PDF 里没有保险期间 → 用主保单号查主保单
+   （`policy_analysis/policy_period.py`），主保单期间取自「保险单」表或本地保单库索引。
+5. **无效附件不刷屏**（2026-12-04）：AI 提取 0 号 0 人 → 判为确定性失败并计入
+   attempts，连续 3 次后放弃（此前会每 30s 无限重试、白烧 LLM 额度）。
 """
 
 import json
@@ -33,6 +39,7 @@ from .config import (
 )
 from .ai_analyzer import AIAnalyzer
 from .writer import PolicyWriter
+from .policy_period import PolicyPeriodResolver
 
 logger = logging.getLogger("policy_analysis")
 
@@ -143,6 +150,8 @@ class PolicyWatcher:
         from insurance_agent.infrastructure.parsers.pymupdf_parser import PyMuPDFParser
         self._analyzer = AIAnalyzer(llm_client=llm, pdf_parser=PyMuPDFParser())
         self._writer = PolicyWriter(self._client)
+        # 主保单期间解析器（批单补齐起止时间用）
+        self._period = PolicyPeriodResolver(client=self._client)
         self._state = _load_state()
         # 额度熔断截止时间戳（0 = 未熔断）
         self._quota_until = 0.0
@@ -208,14 +217,35 @@ class PolicyWatcher:
                 if result.get("error"):
                     raise RuntimeError(result["error"])
 
-                # 4. 回写保险单表
+                # 兜底：AI 完全没识别出任何内容（无保单号、无批单号、无人员）
+                #   典型场景：上传的是扫描件/手机照片件（文件名 IMG_xxxx.pdf），
+                #   文字层是乱码 → AI 提取 0 人、0 号。
+                #   ⚠️ 旧逻辑把它当**成功**处理 → 状态文件不记 failed →
+                #      每 30s 重试一次、无限刷屏 + 白烧 LLM 额度。
+                #   → 现在判定为**确定性失败**，计入 attempts，
+                #      连续 MAX_ATTEMPTS 次后自动放弃，并留下告警日志。
+                if (not result.get("main_policy_number")
+                        and not result.get("batch_policy_number")
+                        and not result.get("persons")):
+                    raise RuntimeError(
+                        "AI 未识别出任何保单信息（疑似非保单文件或扫描件无法识别）：%s" % att_name)
+
+                # 4. 补齐保险期间
+                #    批单 PDF 里通常**没有**保险期间，只有「批单生效日期」→
+                #    用保单号去查主保单，从主保单取起始/起止时间。
+                self._fill_period(result)
+
+                # 5. 回写保险单表（保险单号/批单号/保单类型/起始时间/起止时间）
                 self._writer.write_policy_numbers(
                     record_id,
                     result["main_policy_number"],
                     result["batch_policy_number"],
+                    policy_type=result.get("policy_type", ""),
+                    start_date=result.get("overall_start_date", ""),
+                    end_date=result.get("overall_end_date", ""),
                 )
 
-                # 5. 回写工人保险清单表
+                # 6. 回写工人保险清单表
                 if result["persons"]:
                     self._writer.write_persons(result["persons"], result)
 
@@ -260,6 +290,68 @@ class PolicyWatcher:
                     "last_error": str(e)[:500],
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
+
+    # ==================== 保险期间补齐 ====================
+
+    def _fill_period(self, result: dict) -> None:
+        """补齐保险期间（批单 → 查主保单）
+
+        背景（2026-12-04 用户反馈）
+        --------------------------
+        「批单」PDF 里**通常没有保险期间**，只有「批单生效日期」。
+        实测例：批单-重庆优欣耀-7116013100260154699001.pdf
+            保险单号 8116013100260154699000 / 批单号 7116013100260154699001
+            批单生效日期 自2026年12月02日零时起生效
+            → 期间缺失 → 人员行「起止时间」为空
+        → 用**主保单号**去查主保单的期间补上。
+
+        口径
+        ----
+        - **批单**：保险期间**一律**取主保单的（批单本身没有期间，
+          AI 提取到的多半是误读），仅当主保单期间查不到时才保留 AI 值。
+        - **主保单**：只在缺失时补（AI 提取的期间本身就是主保单的）。
+        """
+        ptype = result.get("policy_type", "")
+        main_no = result.get("main_policy_number", "")
+        batch_no = result.get("batch_policy_number", "")
+
+        if ptype == "主保单" and result.get("overall_start_date") and result.get("overall_end_date"):
+            return  # 主保单期间齐全，无需查
+
+        if not main_no and not batch_no:
+            return
+
+        try:
+            period = self._period.resolve(main_no, batch_no)
+        except Exception as e:
+            logger.warning("解析主保单期间失败: %s", e)
+            return
+
+        if not period.found:
+            logger.info("未找到主保单 %s 的保险期间，保留 AI 提取值（起始=%s 止期=%s）",
+                        main_no or batch_no, result.get("overall_start_date"),
+                        result.get("overall_end_date"))
+            return
+
+        if ptype == "批单":
+            # 批单：主保单期间为准（覆盖 AI 值）
+            result["overall_start_date"] = period.start_date or result.get("overall_start_date", "")
+            result["overall_end_date"] = period.end_date or result.get("overall_end_date", "")
+            logger.info("批单 %s：保险期间取自主保单 %s → %s ~ %s（来源=%s）",
+                        batch_no, period.main_policy_number,
+                        result["overall_start_date"], result["overall_end_date"],
+                        period.source)
+        else:
+            # 主保单：只补空缺
+            if not result.get("overall_start_date"):
+                result["overall_start_date"] = period.start_date
+            if not result.get("overall_end_date"):
+                result["overall_end_date"] = period.end_date
+            if period.start_date or period.end_date:
+                logger.info("主保单 %s：补齐保险期间 → %s ~ %s（来源=%s）",
+                            period.main_policy_number,
+                            result["overall_start_date"], result["overall_end_date"],
+                            period.source)
 
     def run_once(self) -> None:
         """单次轮询"""
