@@ -106,16 +106,20 @@ class _FakeClient:
         return list(records)
 
 
-class TestWritePersonsAppendOnly(unittest.TestCase):
-    """2026-12-02：入库语义 = 纯新增，不替换"""
+class TestWritePersonsReplace(unittest.TestCase):
+    """2026-12-07 回滚：入库语义恢复为「按姓名+证件号替换」
+
+    背景：2026-12-02 曾改为「一律新增，一人多条」，现按用户要求取消，
+    回到「命中已有记录 → batch_update 替换；未命中 → batch_create 新增」。
+    """
 
     def _person(self, name="张三", id_no="110101199001011234", **kw):
         p = {"name": name, "id_number": id_no, "status": "正常"}
         p.update(kw)
         return p
 
-    def test_existing_person_is_not_replaced(self):
-        """表里已有同一人 → 仍然**新增**一行，绝不 update"""
+    def test_existing_person_is_replaced(self):
+        """表里已有同一人 → batch_update 替换，绝不重复新增"""
         client = _FakeClient([
             {"record_id": "recExisting", "fields": {
                 "姓名": "张三", "证件号码": "110101199001011234"}},
@@ -123,24 +127,73 @@ class TestWritePersonsAppendOnly(unittest.TestCase):
         writer = PolicyWriter(client)
         stat = writer.write_persons([self._person()], {})
 
-        self.assertEqual(stat["created"], 1, "已有同一人也应新增一行")
-        self.assertEqual(stat["updated"], 0, "不再做替换")
-        self.assertEqual(len(client.created), 1)
-        self.assertEqual(len(client.updated), 0, "不应调用 batch_update")
+        self.assertEqual(stat["created"], 0, "命中已有行不应新增")
+        self.assertEqual(stat["updated"], 1, "应替换已有行")
+        self.assertEqual(len(client.created), 0)
+        self.assertEqual(client.updated[0]["record_id"], "recExisting")
 
-    def test_no_full_table_scan(self):
-        """纯新增不需要全表索引 → 不应触发 search_records / list_records"""
+    def test_all_history_rows_of_same_person_replaced(self):
+        """同一人在表里有多条历史行 → 全部替换（保持数据一致）"""
+        client = _FakeClient([
+            {"record_id": "recA", "fields": {
+                "姓名": "张三", "证件号码": "110101199001011234"}},
+            {"record_id": "recB", "fields": {
+                "姓名": "张三", "证件号码": "110101199001011234"}},
+        ])
+        writer = PolicyWriter(client)
+        stat = writer.write_persons([self._person()], {})
+        self.assertEqual(stat["updated"], 2)
+        self.assertEqual({u["record_id"] for u in client.updated}, {"recA", "recB"})
+
+    def test_full_table_index_is_built(self):
+        """替换语义必须先建全表索引 → 应触发一次轻量检索"""
+        client = _FakeClient([])
+        writer = PolicyWriter(client)
+        writer.write_persons([self._person()], {})
+        self.assertEqual(client.search_calls, 1, "应构建一次全表去重索引")
+
+    def test_stale_external_index_is_rebuilt_inside_lock(self):
+        """锁外旧索引不含该人 → 必须在锁内重建后改为 update，而不是重复 create"""
         client = _FakeClient([
             {"record_id": "recExisting", "fields": {
                 "姓名": "张三", "证件号码": "110101199001011234"}},
         ])
         writer = PolicyWriter(client)
-        writer.write_persons([self._person()], {})
+        stale_index = {}          # 锁外快照：空的 → 会误判「不存在」
+        stat = writer.write_persons([self._person()], {}, index=stale_index)
+        self.assertEqual(stat["created"], 0, "锁外索引必须被锁内重建，不应重复创建")
+        self.assertEqual(stat["updated"], 1)
+        self.assertEqual(len(client.created), 0)
+        # 重建后的索引应回填到调用方同一个对象
+        self.assertIn("张三|110101199001011234", stale_index)
 
-        self.assertEqual(client.search_calls, 0, "不应全表检索")
-        self.assertEqual(client.list_calls, 0, "不应全表列举")
+    def test_fresh_index_used_when_caller_holds_lock(self):
+        """调用方已持锁且索引在锁内构建 → 直接复用，不再全表扫描"""
+        client = _FakeClient([
+            {"record_id": "recExisting", "fields": {
+                "姓名": "张三", "证件号码": "110101199001011234"}},
+        ])
+        writer = PolicyWriter(client)
+        with cross_process_lock("worker_insurance", timeout=5):
+            idx = writer._build_existing_index()
+            scans_before = client.search_calls
+            stat = writer.write_persons([self._person()], {}, index=idx)
+        self.assertEqual(stat["updated"], 1)
+        self.assertEqual(client.search_calls, scans_before, "持锁时不应重复全表扫描")
 
-    def test_new_person_created(self):
+    def test_index_maintained_for_next_file(self):
+        """新增成功的记录应写回索引，后续文件不再重复建行"""
+        client = _FakeClient([])
+        writer = PolicyWriter(client)
+        idx = writer._build_existing_index()
+        with cross_process_lock("worker_insurance", timeout=5):
+            first = writer.write_persons([self._person()], {}, index=idx)
+            second = writer.write_persons([self._person()], {}, index=idx)
+        self.assertEqual(first["created"], 1)
+        self.assertEqual(second["created"], 0, "第二批应命中索引做替换")
+        self.assertEqual(second["updated"], 1)
+
+    def test_new_person_created_when_absent(self):
         client = _FakeClient([])
         writer = PolicyWriter(client)
         stat = writer.write_persons([self._person()], {})
@@ -156,21 +209,20 @@ class TestWritePersonsAppendOnly(unittest.TestCase):
         self.assertEqual(stat["created"], 1, "批内同一人应去重")
         self.assertEqual(len(client.created), 1)
 
-    def test_batch_key_prefers_id_number(self):
-        """批内去重键：优先证件号；同证件号不同姓名也算同一人"""
+    def test_dedup_key_is_name_plus_id(self):
+        """去重键 = 姓名|证件号：同证件号不同姓名视为不同人（两行）"""
         client = _FakeClient([])
         writer = PolicyWriter(client)
         stat = writer.write_persons(
             [self._person(name="张三"), self._person(name="李四")], {})
-        self.assertEqual(stat["created"], 1, "同证件号不同姓名应视为同一人")
+        self.assertEqual(stat["created"], 2)
 
-    def test_batch_key_falls_back_to_name(self):
-        """证件号缺失时退回按姓名去重"""
+    def test_empty_name_falls_back_to_id_only(self):
+        """姓名为空但证件号相同 → 同一人，只写一行"""
         client = _FakeClient([])
         writer = PolicyWriter(client)
         stat = writer.write_persons(
-            [{"name": "王五", "id_number": "", "status": "正常"},
-             {"name": "王五", "id_number": "", "status": "正常"}], {})
+            [{"name": "", "id_number": "X9"}, {"name": "", "id_number": "X9"}], {})
         self.assertEqual(stat["created"], 1)
 
     def test_person_without_name_and_id_skipped(self):
