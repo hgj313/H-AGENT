@@ -19,8 +19,10 @@
    （实测 `51011219850711091X` 有一行姓名写成「居民身份」），
    按复合键分组会漏掉这一组。
 
-2. **保留「起始时间」最新的一行**为主行 —— 起始时间代表当前保单周期，
-   最新的那条才是当前有效状态。其余行删除。
+2. **保留「保险期间跨度最长」的一行**为主行（2026-12-07 用户指定）——
+   即「起止时间 − 起始时间」最大的那条，覆盖天数最多。
+   跨度打平时依次按「起始时间最新 → 新增时间最新 → 字段最全」兜底。
+   其余行删除。
 
 3. **合并**：主行缺失的字段用同组其它行补齐（仅限白名单字段，
    且「批单号」只在主保单号相同时才补）。
@@ -53,6 +55,8 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from .config import WORKER_INSURANCE_TABLE, load_feishu_config
+from .file_lock import cross_process_lock
+from .writer import WORKER_WRITE_LOCK
 
 BACKUP_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -134,12 +138,29 @@ def group_records(recs):
 
 
 def pick_keep(items):
-    """挑主行：起始时间最新 → 新增时间最新 → 字段最全 → record_id 最大"""
+    """挑主行：**保险期间跨度最长**（起止时间覆盖天数最多）
+
+    排序优先级（2026-12-07 用户指定）：
+      1. 跨度 = 起止时间 − 起始时间（越大越好）
+      2. 起始时间最新（跨度打平时的兜底）
+      3. 新增时间最新
+      4. 字段最全
+      5. record_id 最大
+
+    ⚠️ 与 `worker_status` 的判定口径**不同**：
+       本函数用于「清理重复行、留哪一条」，用户要求留覆盖期间最长的；
+       而「当前是否正常参保」必须看**起始时间最新**的一条（`worker_status`）。
+       两者不要混用。
+    """
     def sort_key(r):
         f = r.get("fields") or {}
         filled = sum(1 for k in f if _field_nonempty(f, k))
+        start = _to_ms(f.get("起始时间"))
+        end = _to_ms(f.get("起止时间"))
+        span = (end - start) if (start and end) else 0
         return (
-            _to_ms(f.get("起始时间")),
+            span,
+            start,
             _to_ms(f.get("新增时间")),
             filled,
             r.get("record_id", ""),
@@ -180,21 +201,20 @@ def plan_merge(keep: dict, others: list):
     return patch
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--apply", action="store_true")
-    args = ap.parse_args()
+def build_plan(recs):
+    """根据记录集算出清理计划（纯计算，不写表）
 
-    from insurance_agent.infrastructure.feishu_bitable_client import load_client_from_config
-
-    client = load_client_from_config(load_feishu_config())
-    recs = client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
-    print("总记录数: %d" % len(recs))
-
+    返回 dict：
+      total    总记录数
+      groups   重复分组数
+      involved 涉及条数
+      to_delete 待删记录（[{record_id, fields}, ...]）
+      patches  待修正 [(record_id, {字段: 值})]
+      conflicts 状态冲突被跳过的组（按「跨度最长」会留下失效行、但组内有正常行）
+      kept     主行摘要
+    """
     by_person = group_records(recs)
     multi = {k: v for k, v in by_person.items() if len(v) > 1}
-    print("重复分组: %d 组，涉及 %d 条" % (len(multi), sum(len(v) for v in multi.values())))
 
     to_delete = []
     patches = []          # [(record_id, {字段: 值})]
@@ -216,6 +236,9 @@ def main():
                 "keep": keep["record_id"],
                 "keep_status": st_keep,
                 "statuses": [str((r.get("fields") or {}).get("状态", "") or "") for r in items],
+                "keep_span_days": round(
+                    (_to_ms(f_keep.get("起止时间")) - _to_ms(f_keep.get("起始时间"))) / 86400000.0, 1)
+                if _to_ms(f_keep.get("起始时间")) and _to_ms(f_keep.get("起止时间")) else 0,
             })
             continue
 
@@ -232,37 +255,48 @@ def main():
             "drop": [r["record_id"] for r in others],
         })
 
-    print("\n将保留 %d 条，删除 %d 条" % (len(kept_summary), len(to_delete)))
-    if conflicts:
-        print("⚠️ 状态冲突需人工确认，跳过 %d 组:" % len(conflicts))
-        for c in conflicts[:10]:
-            print("   %s keep=%s(%s) statuses=%s" % (
-                c["key"][1], c["keep"], c["keep_status"], c["statuses"]))
+    return {
+        "total": len(recs),
+        "groups": len(multi),
+        "involved": sum(len(v) for v in multi.values()),
+        "to_delete": to_delete,
+        "patches": patches,
+        "conflicts": conflicts,
+        "kept": kept_summary,
+    }
 
-    print("\n--- 姓名修正 / 字段补齐（%d 条）---" % len(patches))
-    for rid, patch in patches[:20]:
+
+def print_plan(plan):
+    print("总记录数: %d" % plan["total"])
+    print("重复分组: %d 组，涉及 %d 条" % (plan["groups"], plan["involved"]))
+    print("\n将保留 %d 条，删除 %d 条" % (len(plan["kept"]), len(plan["to_delete"])))
+
+    if plan["conflicts"]:
+        print("\n⚠️ 状态冲突需人工确认，跳过 %d 组（按「跨度最长」会留下失效行，"
+              "但组内有正常行）:" % len(plan["conflicts"]))
+        for c in plan["conflicts"][:10]:
+            print("   %s keep=%s(%s 跨度%.0f天) statuses=%s" % (
+                c["key"][1], c["keep"], c["keep_status"],
+                c["keep_span_days"], c["statuses"]))
+        if len(plan["conflicts"]) > 10:
+            print("   ... 其余 %d 组" % (len(plan["conflicts"]) - 10))
+
+    print("\n--- 姓名修正 / 字段补齐（%d 条）---" % len(plan["patches"]))
+    for rid, patch in plan["patches"][:20]:
         print("   %s → %s" % (rid, {k: (v if k != "保险单" else "<附件>")
                                    for k, v in patch.items()}))
 
     print("\n--- 前 15 条待删除 ---")
-    for r in to_delete[:15]:
+    for r in plan["to_delete"][:15]:
         f = r["fields"]
         print("   %s  %s %s 状态=%r 起始=%r 保单=%r" % (
             r["record_id"], f.get("姓名"), f.get("证件号码"),
             f.get("状态"), f.get("起始时间"), f.get("保单号")))
-    if len(to_delete) > 15:
-        print("   ... 其余 %d 条" % (len(to_delete) - 15))
+    if len(plan["to_delete"]) > 15:
+        print("   ... 其余 %d 条" % (len(plan["to_delete"]) - 15))
 
-    if not args.apply:
-        print("\n[dry-run] 未执行。加 --apply 执行。")
-        return
-    if conflicts:
-        print("\n⚠️ 存在状态冲突组，已中止执行（先人工处理）。")
-        return
-    if not to_delete and not patches:
-        print("无需处理。")
-        return
 
+def _write_backup(to_delete, patches):
     backup = {
         "table_id": WORKER_INSURANCE_TABLE,
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -271,24 +305,67 @@ def main():
     }
     with open(BACKUP_PATH, "w", encoding="utf-8") as f:
         json.dump(backup, f, ensure_ascii=False, indent=2)
-    print("\n已备份 %d 条删除 + %d 条修正 → %s"
-          % (len(backup["deleted"]), len(backup["patched"]), BACKUP_PATH))
+    return backup
 
-    if patches:
-        client.batch_update(
-            [{"record_id": rid, "fields": p} for rid, p in patches],
-            table_id=WORKER_INSURANCE_TABLE,
-        )
-        print("已修正 %d 条" % len(patches))
 
-    deleted = client.batch_delete([r["record_id"] for r in to_delete],
-                                   table_id=WORKER_INSURANCE_TABLE)
-    print("已删除 %d 条" % deleted)
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--apply", action="store_true")
+    args = ap.parse_args()
+
+    from insurance_agent.infrastructure.feishu_bitable_client import load_client_from_config
+
+    client = load_client_from_config(load_feishu_config())
+    recs = client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
+    plan = build_plan(recs)
+    print_plan(plan)
+
+    if not args.apply:
+        print("\n[dry-run] 未执行。加 --apply 执行。")
+        return
+
+    # ⚠️ 清理是破坏性写表操作，必须与常驻监听**互斥**：
+    #   `policy_analysis` 监听也写「工人保险清单」（替换语义）。
+    #   如果监听起来在计划算完之后对某人做了 batch_update 替换，
+    #   我们手里这份计划可能把刚被更新的行当成「多余行」删掉 → 该人数据丢失。
+    #   → 在跨进程写锁内**重新拉表并重算计划**，再执行。
+    with cross_process_lock(WORKER_WRITE_LOCK, timeout=600.0) as acquired:
+        if not acquired:
+            print("\n❌ 未获取到「工人保险清单」写锁（监听正在写），已中止，请稍后重试。")
+            return
+
+        print("\n已获取写锁，锁内重新拉表并重算计划 ...")
+        recs = client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
+        plan = build_plan(recs)
+        to_delete, patches = plan["to_delete"], plan["patches"]
+        print("锁内计划：删除 %d 条，修正 %d 条，跳过冲突 %d 组"
+              % (len(to_delete), len(patches), len(plan["conflicts"])))
+
+        if not to_delete and not patches:
+            print("无需处理。")
+            return
+
+        _write_backup(to_delete, patches)
+        print("已备份 %d 条删除 + %d 条修正 → %s"
+              % (len(to_delete), len(patches), BACKUP_PATH))
+
+        if patches:
+            client.batch_update(
+                [{"record_id": rid, "fields": p} for rid, p in patches],
+                table_id=WORKER_INSURANCE_TABLE,
+            )
+            print("已修正 %d 条" % len(patches))
+
+        deleted = client.batch_delete([r["record_id"] for r in to_delete],
+                                       table_id=WORKER_INSURANCE_TABLE)
+        print("已删除 %d 条" % deleted)
 
     recs2 = client.list_records(WORKER_INSURANCE_TABLE, page_size=500)
     by2 = group_records(recs2)
     dup2 = {k: v for k, v in by2.items() if len(v) > 1}
-    print("\n清理后总记录数: %d，剩余重复分组: %d" % (len(recs2), len(dup2)))
+    print("\n清理后总记录数: %d，剩余重复分组: %d（含跳过的冲突组）"
+          % (len(recs2), len(dup2)))
 
 
 if __name__ == "__main__":

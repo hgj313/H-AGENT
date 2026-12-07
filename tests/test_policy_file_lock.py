@@ -336,12 +336,33 @@ class TestDedupWorkers(unittest.TestCase):
         self.assertEqual(len(groups), 2)
         self.assertEqual(len(groups[("id", "X1")]), 2)
 
-    def test_pick_keep_uses_latest_start(self):
+    def test_pick_keep_prefers_longest_span(self):
+        """2026-12-07：保留保险期间**跨度最长**的一行（即使它起始更早）"""
+        d = 86400000
+        recs = [
+            # 90 天，起始更早
+            {"record_id": "long", "fields": {"起始时间": 1787760000000,
+                                             "起止时间": 1787760000000 + 90 * d}},
+            # 31 天，起始更新
+            {"record_id": "new", "fields": {"起始时间": 1787760000000 + 91 * d,
+                                            "起止时间": 1787760000000 + 122 * d}},
+        ]
+        self.assertEqual(dw.pick_keep(recs)["record_id"], "long",
+                         "应保留跨度 90 天的那行，而不是起始最新的 31 天那行")
+
+    def test_pick_keep_falls_back_to_latest_start_when_span_tied(self):
+        """跨度打平（纯重复写入）→ 按起始时间最新兜底"""
         recs = [
             {"record_id": "old", "fields": {"起始时间": 1787760000000, "新增时间": 1}},
             {"record_id": "new", "fields": {"起始时间": 1795708800000, "新增时间": 2}},
         ]
         self.assertEqual(dw.pick_keep(recs)["record_id"], "new")
+
+    def test_pick_keep_handles_missing_dates(self):
+        """起止时间缺失 → 跨度按 0 处理，不抛异常"""
+        recs = [{"record_id": "a", "fields": {}},
+                {"record_id": "b", "fields": {"姓名": "张三"}}]
+        self.assertIn(dw.pick_keep(recs)["record_id"], ("a", "b"))
 
     def test_plan_merge_fills_missing_batch_no_only_same_policy(self):
         keep = {"record_id": "k", "fields": {"姓名": "张三", "保单号": "P1"}}
