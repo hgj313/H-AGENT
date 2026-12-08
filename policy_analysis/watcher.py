@@ -50,6 +50,7 @@ from .config import (
 from .ai_analyzer import AIAnalyzer
 from .writer import PolicyWriter
 from .policy_period import PolicyPeriodResolver
+from . import roster_gate
 
 logger = logging.getLogger("policy_analysis")
 
@@ -174,6 +175,8 @@ class PolicyWatcher:
         # 已放弃记录的告警去重集合：放弃是**终态**，每 30s 轮询都会重新扫到，
         # 若不去重会无限刷同样的 WARNING 把日志淹掉（2026-12-08 实测每轮 11 条）
         self._gave_up_warned = set()
+        # 「人员已暂存、等保单起期」的记录指纹（每轮刷新，避免逐条读文件）
+        self._pending: dict = {}
 
     # ==================== 待处理判定 ====================
 
@@ -218,6 +221,11 @@ class PolicyWatcher:
         if not fields.get(POLICY_NO_FIELD):
             return True
         fingerprint = self._fingerprint(record)
+        # 人员已提取但保单未起期、已暂存 → 由 _flush_due_rosters 到期补写，
+        # 不要重跑 LLM（省额度，且重跑会再被内容审核 1026 拦）
+        # ⚠️ 用 getattr 兜底：老测试用 object.__new__ 装配实例，没有 _pending
+        if fingerprint in (getattr(self, "_pending", None) or {}):
+            return False
         st = self._state.get(fingerprint) or {}
         if not st.get("incomplete"):
             return False
@@ -323,9 +331,24 @@ class PolicyWatcher:
                     end_date=result.get("overall_end_date", ""),
                 )
 
-                # 6. 回写工人保险清单表
+                # 6. 回写工人保险清单表 —— **前置条件**（2026-12-08 用户需求）：
+                #    只有「今天 >= 保单起始时间」才入库；起始时间在未来 → 暂存，
+                #    到期由 _flush_due_rosters 自动补写。
+                #    ⚠️ 不能直接丢弃：监听对每条记录只处理一次（之后状态 done 永久跳过），
+                #       当场丢掉 persons 等到期后也再没人来写 → 人员永久缺失。
+                deferred_roster = False
                 if result["persons"]:
-                    self._writer.write_persons(result["persons"], result)
+                    start = result.get("overall_start_date", "")
+                    if roster_gate.is_started(start):
+                        self._writer.write_persons(result["persons"], result)
+                    else:
+                        deferred_roster = True
+                        roster_gate.defer(fingerprint, record_id, result)
+                        logger.info(
+                            "人员入库延后：保单 %s 起始时间 %s 未到（今天 %s），"
+                            "%d 人已暂存，到期自动补写",
+                            result["main_policy_number"] or result["batch_policy_number"],
+                            start, time.strftime("%Y-%m-%d"), len(result["persons"]))
 
                 # 记录哪些字段仍缺失 → 下一轮轮询继续重试
                 # ⚠️ 2026-12-08 修复：旧逻辑只要「保险单号」非空就永远跳过，
@@ -338,6 +361,9 @@ class PolicyWatcher:
                     "batch_policy_number": result["batch_policy_number"],
                     "persons": len(result["persons"]),
                 }
+                if deferred_roster:
+                    entry["persons_deferred"] = True
+                    entry["deferred_start"] = result.get("overall_start_date", "")
                 if missing:
                     entry["incomplete"] = True
                     entry["missing"] = missing
@@ -442,8 +468,75 @@ class PolicyWatcher:
                             result["overall_start_date"], result["overall_end_date"],
                             period.source)
 
+    # ==================== 人员入库前置条件（未起期暂存 → 到期补写） ====================
+
+    def _flush_due_rosters(self) -> None:
+        """把「已到保单起始时间」的暂存人员补写进「工人保险清单」
+
+        背景：未起期的保单人员不立即入库（用户 2026-12-08 需求），但监听对每条
+        记录只处理一次 → 必须由这里按时补写，否则人员永久缺失。
+        """
+        pending = roster_gate.load_pending()
+        self._pending = pending
+        if not pending:
+            return
+
+        due = roster_gate.due_keys(pending)
+        if not due:
+            earliest = min((str((e or {}).get("start_date") or "")
+                            for e in pending.values()), default="-")
+            logger.info("人员入库暂存中：%d 条未到起始时间（最早 %s）",
+                        len(pending), earliest)
+            return
+
+        changed = False
+        for fp in due:
+            entry = pending.get(fp) or {}
+            persons = entry.get("persons") or []
+            info = entry.get("policy_info") or {}
+            if not persons:
+                pending.pop(fp, None)
+                changed = True
+                continue
+            try:
+                stat = self._writer.write_persons(persons, info)
+            except Exception as e:
+                entry["attempts"] = int(entry.get("attempts", 0)) + 1
+                entry["last_error"] = str(e)[:300]
+                pending[fp] = entry
+                changed = True
+                logger.exception("暂存人员补写失败 %s（第 %d 次）: %s",
+                                 fp, entry["attempts"], e)
+                continue
+            # 写锁没拿到 / 批量失败（created=-1）都算未成功 → 留在队列下轮重试
+            if (stat.get("error") or stat.get("created") == -1
+                    or stat.get("updated") == -1):
+                entry["attempts"] = int(entry.get("attempts", 0)) + 1
+                entry["last_error"] = str(stat.get("error") or "写入未成功")[:300]
+                pending[fp] = entry
+                changed = True
+                logger.warning("暂存人员补写未成功 %s（第 %d 次）：%s",
+                               fp, entry["attempts"], stat)
+                continue
+            logger.info(
+                "人员入库到期补写 %s：保单 %s（起始 %s）→ 新增 %d 更新 %d",
+                fp, entry.get("policy_number") or entry.get("batch_policy_number"),
+                entry.get("start_date"), stat.get("created"), stat.get("updated"))
+            pending.pop(fp, None)
+            changed = True
+
+        self._pending = pending
+        if changed:
+            roster_gate.save_pending(pending)
+
     def run_once(self) -> None:
         """单次轮询"""
+        # 0. 先补写「已到起始时间」的暂存人员（前置条件的配套：未起期人员不能永久滞留）
+        try:
+            self._flush_due_rosters()
+        except Exception as e:
+            logger.exception("暂存人员补写异常: %s", e)
+
         # 额度熔断中：跳过本轮，避免无谓的 LLM 调用与日志噪音
         if self._quota_until > time.time():
             remain = int(self._quota_until - time.time())

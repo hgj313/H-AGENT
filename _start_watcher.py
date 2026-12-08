@@ -72,19 +72,31 @@ def main():
         print("    如需重启，请运行「重启保单分析监听(双击运行).bat」")
         return 0
 
+    killed_pid = 0
     if pid_alive(old) and restart:
         print("重启：先停止旧实例 ...")
         if not kill_tree(old):
             print("⚠️  旧实例杀不掉（可能仍是 SYSTEM 身份）。请右键「以管理员身份运行」本脚本。")
             return 4
-        # /T 有时滞后，等一下再确认
-        for _ in range(10):
+        killed_pid = old
+        # /T 有时滞后：taskkill 返回后进程仍处于 dying 状态，OpenProcess 还能拿到句柄，
+        # 新实例会误判「已有实例存活」而自杀（2026-12-08 实测：锁残留旧 PID，重启后一个都不剩）
+        gone = False
+        for _ in range(30):          # 最长 18 秒
             time.sleep(0.6)
             if not pid_alive(old):
+                gone = True
                 break
-        if pid_alive(old):
+        if not gone:
             print("❌ 旧实例 %d 仍在运行，放弃重启。" % old)
             return 4
+        # 旧进程已彻底消失 → 必须清掉残留锁，否则新实例启动时读到旧 PID 会直接退出
+        try:
+            if os.path.exists(LOCK):
+                os.remove(LOCK)
+                print("   已清理残留锁文件。")
+        except OSError as e:
+            print("   （清理锁文件失败：%s，继续尝试启动）" % e)
         old = 0
         print("   旧实例已停止。")
 
@@ -117,7 +129,7 @@ def main():
     while time.time() - t0 < 15:
         time.sleep(1)
         new_pid = read_lock()
-        if new_pid and new_pid != old and pid_alive(new_pid):
+        if new_pid and new_pid != old and new_pid != killed_pid and pid_alive(new_pid):
             ok = True
             break
 

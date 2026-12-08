@@ -70,21 +70,32 @@ def _pid_alive(pid):
 
 
 def _acquire_lock():
-    try:
-        if os.path.exists(LOCK_PATH):
-            try:
-                old = int(open(LOCK_PATH, "r", encoding="utf-8").read().strip())
-            except Exception:
-                old = None
-            if old and _pid_alive(old) and old != os.getpid():
-                log(f"单实例锁冲突：已有 watchdog (PID {old})，本进程退出。")
-                return False
-        with open(LOCK_PATH, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
-        return True
-    except Exception as e:
-        log(f"锁写入失败（忽略继续）: {e}")
-        return True
+    """单实例锁。
+
+    ⚠️ 刚被 taskkill 的进程会短暂处于 dying 状态，_pid_alive 仍可能返回 True
+    （OpenProcess 还能拿到句柄）→ 必须重试确认。否则重启时新实例误判
+    「已有实例存活」直接退出，旧的又被杀了，结果一个监听都不剩（2026-12-08 实测）。
+    """
+    for attempt in range(3):
+        try:
+            if os.path.exists(LOCK_PATH):
+                try:
+                    old = int(open(LOCK_PATH, "r", encoding="utf-8").read().strip())
+                except Exception:
+                    old = None
+                if old and old != os.getpid() and _pid_alive(old):
+                    if attempt < 2:
+                        time.sleep(2.0)
+                        continue
+                    log(f"单实例锁冲突：已有 watchdog (PID {old})，本进程退出。")
+                    return False
+            with open(LOCK_PATH, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            return True
+        except Exception as e:
+            log(f"锁写入失败（忽略继续）: {e}")
+            return True
+    return True
 
 
 def _release_lock():
