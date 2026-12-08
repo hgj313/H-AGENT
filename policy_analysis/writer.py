@@ -447,6 +447,18 @@ class PolicyWriter:
                  or policy_info.get("overall_start_date", ""))
         end = p.get("end_date") or policy_info.get("overall_end_date", "")
 
+        # ⚠️ 批单里 AI 常把「批单生效日期」同时当成人员的终止日期（批单只有一列日期），
+        #    导致 起始 == 终止，而主保单止期明显更晚。
+        #    ⚠️⚠️ 但**减保/换出**人员是例外：起=止=生效日 是事实（当天退出），
+        #    其状态为「失效」——若一并改成主保单止期，会把已退保的人算成在保。
+        #    判据：有批单号 + 状态=正常 + 终止日==起始日 + 主保单止期更晚 → 回落主保单止期。
+        #    （2026-12-08 实测：严四向/韩学豪 是批单「换出/减少」人员，起=止 正确，不可改）
+        overall_end = policy_info.get("overall_end_date", "") or ""
+        if (policy_info.get("batch_policy_number") and end and start
+                and end == start and overall_end and overall_end > end
+                and (p.get("status") or "正常") == "正常"):
+            end = overall_end
+
         fields = {
             "姓名": p.get("name", ""),
             "证件号码": p.get("id_number", ""),
