@@ -23,8 +23,11 @@
 - 国寿：``202666...`` = 主、``2026G01...`` = 批
 """
 
+import logging
 import re
 from typing import List, Tuple
+
+logger = logging.getLogger(__name__)
 
 # 号段前缀 → 类型（"主"=主保单号，"批"=批单号）
 # 顺序敏感：长前缀在前，避免 "202666" 抢占 "2026G01"
@@ -46,6 +49,10 @@ _PREFIX_RULES: List[Tuple[str, str]] = [
     ("81160", "主"),
     ("71160", "批"),
     ("61160", "批"),
+    # 中国人寿财险（2026-12-08 实测：本地库主保单 668701* 共 6 条；
+    #   批单号 688701* —— 例「批单-深圳市祥胜建设有限公司-688701202644017100031339」）
+    ("668701", "主"),
+    ("688701", "批"),
     # 华安 / 北部湾 / 平安养老 / 大地 / 申能 / 阳光 / 黄河
     ("613010104", "主"),
     ("804147", "主"),
@@ -76,6 +83,17 @@ _MAIN_LABEL_RE = (
 )
 
 _BATCH_NAME_PATTERN = re.compile(r"批单|批改|替换|批增|批减")
+
+# 「裸号」正则：正文里**不以标签相邻**的独立长数字串
+# ⚠️ 2026-12-08 实测踩坑：中国人寿财险的批单 PDF 排版是
+#     批单号：\n保单号：\n投保人名称：\n被保险人名称：\n
+#     688701202644017100031339\n668701202644017100019352\n深圳市祥胜建设有限公司\n…
+#   —— 标签与值**分行且整体错位**，`保单号[：:\s]*(\d{12,30})` 根本匹配不到
+#   （标签后面跟的是别的标签）。只能把正文里的独立长数字串捞出来，
+#   再靠号段前缀区分主/批。
+# 长度取 18~24 位：真实保单号都在这个区间（8116013100260162220000=22 位，
+# 668701202644017100019352=24 位），且能排除保费/费率/日期等短数字。
+_BARE_NO_RE = re.compile(r"(?<![0-9A-Za-z])(\d{18,24})(?![0-9A-Za-z])")
 
 # 批单号末尾的批改序号：`-2` / `-001` / `-006` / `-023` / `-112`
 _BATCH_SEQ_RE = re.compile(r"^(?P<main>[A-Z0-9]{%d,})-(\d{1,4})$" % _MIN_NO_LEN)
@@ -188,6 +206,17 @@ def extract_numbers_from_text(text: str) -> Tuple[str, List[str]]:
         if no not in all_nos:
             all_nos.append(no)
 
+    # 「裸号」兜底：标签与值错位排版时（见 _BARE_NO_RE 注释），
+    # 把正文里的独立长数字串也纳入候选，再由号段前缀区分主/批。
+    # 只收**能被号段前缀识别**的，避免把保费/费率/日期当成保单号。
+    for m in _BARE_NO_RE.finditer(text):
+        no = m.group(1)
+        if no in all_nos:
+            continue
+        if not classify_by_prefix(no):
+            continue
+        all_nos.append(no)
+
     return batch_no, all_nos
 
 
@@ -209,6 +238,30 @@ def _pick_more_specific(a: str, b: str) -> str:
     if a.startswith(b):
         return a
     return a
+
+
+def is_hash_like(no: str) -> bool:
+    """判断号码是否「哈希形态」—— 绝不可能是真实保单号
+
+    ⚠️ 2026-12-08 实测踩坑：飞书上传附件时若原文件名丢失，系统会生成
+       32 位 md5 摘要当文件名（如 `b4eebd31f0f84882b54fb7108c7fc073(1).pdf`）。
+       旧版规则从文件名取号时把这份 md5 当成了保险单号，写进「保险单」表，
+       造成「保险单号 = b4eebd31f0f84882b54fb7108c7fc073」这种脏数据，
+       而真正的号（`6130101040320260000001-116`）明明就在 PDF 正文里。
+
+    真实保单号特征：含字母前缀（ASHH/BSHH/PE07/PS07…）或纯数字但长度 ≥ 18，
+    **绝不会**是 32 位纯 hex。
+    """
+    s = (no or "").strip()
+    if not s:
+        return False
+    if _HEX32_RE.match(s):
+        return True
+    # 带批改序号的哈希形态：`b4eebd31f0f84882b54fb7108c7fc073-116`
+    m = _BATCH_SEQ_RE.match(s.upper())
+    if m and _HEX32_RE.match(m.group("main")):
+        return True
+    return False
 
 
 def resolve_policy_numbers(text: str, file_name: str = "") -> Tuple[str, str, str]:
@@ -255,6 +308,36 @@ def resolve_policy_numbers(text: str, file_name: str = "") -> Tuple[str, str, st
             if no != batch_no and classify_by_prefix(no) == "主":
                 main_no = no
                 break
+
+    # ⚠️ 2026-12-08：哈希形态兜底
+    #   文件名是系统生成的 32 位 md5 时，从文件名取到的号就是这份 md5。
+    #   真正的号在正文里 → 丢弃哈希值，用正文号段重新取。
+    if is_hash_like(main_no) or is_hash_like(batch_no):
+        hash_main, hash_batch = main_no, batch_no
+        main_no = batch_no = ""
+        for no in all_nos:
+            kind = classify_by_prefix(no)
+            if kind == "主" and not main_no:
+                main_no = no
+            elif kind == "批" and not batch_no:
+                batch_no = no
+        if not main_no and not batch_no and all_nos:
+            # 正文里只有一个号 → 按号段特征定归属
+            only = all_nos[0]
+            if classify_by_prefix(only) == "主":
+                main_no = only
+            else:
+                batch_no = only
+        if tag_batch and not batch_no:
+            batch_no = tag_batch
+        # 纯批单 PDF：正文只有「批单号」→ 主保单号由批单号推导
+        if main_no and is_hash_like(main_no):
+            m = _BATCH_SEQ_RE.match(main_no.upper())
+            main_no = m.group("main") if m else ""
+        if batch_no and is_hash_like(batch_no):
+            batch_no = ""
+        logger.debug("单号哈希形态兜底: %s/%s → %s/%s",
+                     hash_main, hash_batch, main_no, batch_no)
 
     # 类型判定
     is_batch = bool(batch_no)

@@ -1,0 +1,146 @@
+{
+  "_comment": "人工核实的保单字段修正值（2026-12-08）。每条都对着 PDF 原件/渲染图逐字核对过。由 apply_manual_fixes.py 写回「保险单」表。",
+  "_verified_at": "2026-12-08",
+  "worker_items": [
+    {
+      "record_id": "reczz28guPqYGLA3",
+      "person": "戴洪平",
+      "id_number": "510228196904197569",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-119",
+      "note": "扫描件视觉识别把保单号漏读一位 0（21位），正确为 22 位 6130101040320260000001。批单号/期间/岗位均正确，仅修保单号。"
+    }
+  ],
+  "items": [
+    {
+      "record_id": "reczz28gtoWU6nXa",
+      "file_name": "IMG_0006(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-119",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "华安财险重庆分公司变更申请扫描件（旋转排版）。保单号 6130101040320260000001（22位，视觉识别曾漏一位0）；落款 2026年12月2日；增加人员：戴洪平 510228196904197569 铺装工。与 reczz28guOhuT4Kx（-119）同源。"
+    },
+    {
+      "record_id": "reczz28e95EuPruy",
+      "file_name": "cf6f389386924e9d978669e139693b75(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-114",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "雇主责任险批单（53人）。原「保险单号」误填为附件 md5 摘要；正文「批单号:6130101040320260000001-114」，保险生效起期 2026-01-15~2027-01-14。"
+    },
+    {
+      "record_id": "reczz28fi44oCVQr",
+      "file_name": "b4eebd31f0f84882b54fb7108c7fc073(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-116",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "雇主责任险批单（53人）。原「保险单号」误填为附件 md5 摘要；正文「批单号:6130101040320260000001-116」。"
+    },
+    {
+      "record_id": "reczz28fkaHZMric",
+      "file_name": "85502_005_b4eebd31f0f84882b54fb7108c7fc073(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-116",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "同 -116 批单，重复上传件。"
+    },
+    {
+      "record_id": "reczz28fkc6QUj05",
+      "file_name": "85502_005_b4eebd31f0f84882b54fb7108c7fc073(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-116",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "同 -116 批单，重复上传件。"
+    },
+    {
+      "record_id": "reczz28fkdtL58uF",
+      "file_name": "85502_005_b4eebd31f0f84882b54fb7108c7fc073(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-116",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "同 -116 批单，重复上传件。"
+    },
+    {
+      "record_id": "reczz28fnd6sXU2P",
+      "file_name": "85502_005_b4eebd31f0f84882b54fb7108c7fc073(1).pdf",
+      "policy_number": "6130101040320260000001",
+      "batch_policy_number": "6130101040320260000001-116",
+      "policy_type": "批单",
+      "start_date": "2026-01-15",
+      "end_date": "2027-01-14",
+      "note": "同 -116 批单，重复上传件。"
+    },
+    {
+      "record_id": "recvvIV1zNQtWr",
+      "file_name": "筑起·李光亮.pdf",
+      "policy_number": "6130104121920260000000162",
+      "batch_policy_number": "6130104121920260000000162-019",
+      "policy_type": "批单",
+      "start_date": "2026-09-19",
+      "end_date": "2026-09-30",
+      "note": "黄河财险批单（扫描件）。正文：保单号6130104121920260000000162 / 批单号...-019；『自2026年09月19日零时起，至2026年09月30日二十四时止』；签单日期 2026-09-19。注：期间取批单自身区间，非主保单期间。"
+    },
+    {
+      "record_id": "recvwz9P9FL2x6",
+      "file_name": "批单_重庆地品晨环境工程有限公司_BSHH01137126QA18PZMA.pdf",
+      "policy_number": "ASHH07037126FN006582",
+      "batch_policy_number": "BSHH01137126QA18PZMA",
+      "policy_type": "批单",
+      "start_date": "2026-07-28",
+      "end_date": "2026-10-28",
+      "note": "太保批单。PDF『保险期间 共92天，自2026年07月28日 00:00:00起至2026年10月28日 00:00:00止』。"
+    },
+    {
+      "record_id": "recvxIUBNj2J7e",
+      "file_name": "批单_重庆恒财生态园林绿化有限公司_BSHH01137126QA1L2YSP.pdf",
+      "policy_number": "ASHH07037126FN008VJV",
+      "batch_policy_number": "BSHH01137126QA1L2YSP",
+      "policy_type": "批单",
+      "start_date": "2026-10-11",
+      "end_date": "2026-11-11",
+      "note": "太保批单。PDF『保险期间 共31天，自2026年10月11日 00:00:00起至2026年11月11日 00:00:00止』。"
+    },
+    {
+      "record_id": "recvxq1pel7iZa",
+      "file_name": "10月1-5类80万含猝死·原始保单.pdf",
+      "policy_number": "6130104121920260000000182",
+      "batch_policy_number": "",
+      "policy_type": "保单",
+      "start_date": "2026-10-01",
+      "end_date": "2026-10-31",
+      "note": "黄河财险雇主责任险保单（97页扫描件，11950人）。『保险期间 31天，自2026年10月01日零时起，至2026年10月31日二十四时止』。"
+    },
+    {
+      "record_id": "reczz28dpsCmxDYl",
+      "file_name": "机械险_P2605032420118390000003438_王松挖机H15LVS0139.pdf",
+      "policy_number": "P2605032420118390000003438",
+      "batch_policy_number": "",
+      "policy_type": "保单",
+      "start_date": "2026-03-25",
+      "end_date": "2027-03-24",
+      "note": "人保机械险。PDF『保险期间：自2026年03月25日00:00:00起至2027年03月24日23:59:59止，共365天』。"
+    },
+    {
+      "record_id": "reczz28dpsCn0IDa",
+      "file_name": "机械险_P2605032420118260000003436_王松挖机XE60DA.pdf",
+      "policy_number": "P2605032420118260000003436",
+      "batch_policy_number": "",
+      "policy_type": "保单",
+      "start_date": "2026-03-25",
+      "end_date": "2027-03-24",
+      "note": "人保机械险。PDF『保险期间：自2026年03月25日00:00:00起至2027年03月24日23:59:59止，共365天』。"
+    }
+  ]
+}

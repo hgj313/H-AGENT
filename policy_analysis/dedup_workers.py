@@ -19,10 +19,18 @@
    （实测 `51011219850711091X` 有一行姓名写成「居民身份」），
    按复合键分组会漏掉这一组。
 
-2. **保留「保险期间跨度最长」的一行**为主行（2026-12-07 用户指定）——
-   即「起止时间 − 起始时间」最大的那条，覆盖天数最多。
-   跨度打平时依次按「起始时间最新 → 新增时间最新 → 字段最全」兜底。
-   其余行删除。
+2. **先按「保单身份」分桶再删**（2026-12-08 起）——
+   身份键 = `(保单号, 批单号, 起始时间, 起止时间)`。
+   只有**四项全同**的行才算重复行（内容一模一样），删到只剩一条。
+   ⚠️ 同一个人若有**不同保单**（续保、换保险公司、不同期次，
+   实测 13 组：李光亮 9 月单 `…162` + 10 月单 `…182`；
+   太保 `FT0017BM` + `FN008VJV` 并存），各保单**至少保留一行**，绝不跨保单删。
+
+   同一份保单内的重复行，保留：
+   「状态=正常」优先 → 新增时间最新 → 字段最全 → record_id 最大。
+
+   （旧口径「跨度最长」仅用于历史审计，见 `pick_keep`；它会把
+   失效行留下、把正常行删掉，故不再用于删除决策。）
 
 3. **合并**：主行缺失的字段用同组其它行补齐（仅限白名单字段，
    且「批单号」只在主保单号相同时才补）。
@@ -169,6 +177,48 @@ def pick_keep(items):
     return sorted(items, key=sort_key)[-1]
 
 
+def policy_identity(f: dict):
+    """「同一份保单」的身份键 —— 只有四项全同才算重复行
+
+    组成：`(保单号, 批单号, 起始时间, 起止时间)`
+
+    ⚠️ 2026-12-08 修：此前按「证件号」分组后直接删「跨度最短」的行，
+    会把**同一个人不同保单/不同期次**的历史行误删（实测 13 组，
+    如李光亮同时有 9 月保单 `...162` 与 10 月保单 `...182`，
+    太保 `FT0017BM` 与 `FN008VJV` 两份并存）。
+    这类「一人多保单」是合法历史，必须保留。
+    """
+    return (
+        str(f.get("保单号", "") or "").strip(),
+        str(f.get("批单号", "") or "").strip(),
+        _to_ms(f.get("起始时间")),
+        _to_ms(f.get("起止时间")),
+    )
+
+
+def pick_keep_same_policy(items):
+    """在同一份保单的重复行里挑主行
+
+    身份键已锁定单号与起止，所以这里只需比：
+      1. 状态为「正常」优先（别留下失效行）
+      2. 新增时间最新
+      3. 字段最全
+      4. record_id 最大
+    """
+    def sort_key(r):
+        f = r.get("fields") or {}
+        filled = sum(1 for k in f if _field_nonempty(f, k))
+        is_normal = 1 if str(f.get("状态", "") or "") == "正常" else 0
+        return (
+            is_normal,
+            _to_ms(f.get("新增时间")),
+            filled,
+            r.get("record_id", ""),
+        )
+
+    return sorted(items, key=sort_key)[-1]
+
+
 def plan_merge(keep: dict, others: list):
     """算出主行需要补齐的字段，以及要修正的姓名"""
     f_keep = keep.get("fields") or {}
@@ -205,13 +255,18 @@ def build_plan(recs):
     """根据记录集算出清理计划（纯计算，不写表）
 
     返回 dict：
-      total    总记录数
-      groups   重复分组数
-      involved 涉及条数
-      to_delete 待删记录（[{record_id, fields}, ...]）
-      patches  待修正 [(record_id, {字段: 值})]
-      conflicts 状态冲突被跳过的组（按「跨度最长」会留下失效行、但组内有正常行）
-      kept     主行摘要
+      total        总记录数
+      groups       重复分组数（同一证件号多行）
+      involved     涉及条数
+      to_delete    待删记录（[{record_id, fields}, ...]）
+      patches      待修正 [(record_id, {字段: 值})]
+      conflicts    状态冲突被跳过的组
+      multi_policy 同一人多份保单的组（只组内去重，跨保单不删）
+      kept         主行摘要
+
+    ⚠️ 2026-12-08 起：先按 `policy_identity` 分桶，**只删同一份保单内的
+    重复行**；同一个人若有多份保单（续保、不同保险公司、不同期次），
+    各保单至少保留一行。
     """
     by_person = group_records(recs)
     multi = {k: v for k, v in by_person.items() if len(v) > 1}
@@ -219,41 +274,58 @@ def build_plan(recs):
     to_delete = []
     patches = []          # [(record_id, {字段: 值})]
     conflicts = []
+    multi_policy = []
     kept_summary = []
 
     for key, items in multi.items():
-        keep = pick_keep(items)
-        others = [r for r in items if r["record_id"] != keep["record_id"]]
-        f_keep = keep.get("fields") or {}
+        # --- 按「保单身份」分桶 ---
+        buckets = defaultdict(list)
+        for r in items:
+            buckets[policy_identity(r.get("fields") or {})].append(r)
 
-        # 一致性校验：组内有「正常」但主行是「失效」→ 不自动删
-        st_keep = str(f_keep.get("状态", "") or "")
-        has_normal = any(str((r.get("fields") or {}).get("状态", "") or "") == "正常"
-                         for r in items)
-        if has_normal and st_keep != "正常":
-            conflicts.append({
-                "key": key,
-                "keep": keep["record_id"],
-                "keep_status": st_keep,
-                "statuses": [str((r.get("fields") or {}).get("状态", "") or "") for r in items],
-                "keep_span_days": round(
-                    (_to_ms(f_keep.get("起止时间")) - _to_ms(f_keep.get("起始时间"))) / 86400000.0, 1)
-                if _to_ms(f_keep.get("起始时间")) and _to_ms(f_keep.get("起止时间")) else 0,
+        if len(buckets) > 1:
+            multi_policy.append({
+                "id_no": key[1],
+                "name": str((items[0].get("fields") or {}).get("姓名", "") or ""),
+                "policies": [list(b) for b in buckets.keys()],
+                "rows": [r["record_id"] for r in items],
             })
-            continue
 
-        patch = plan_merge(keep, others)
-        if patch:
-            patches.append((keep["record_id"], patch))
-        to_delete.extend(others)
-        kept_summary.append({
-            "id_no": key[1],
-            "keep": keep["record_id"],
-            "name": str(f_keep.get("姓名", "") or ""),
-            "status": st_keep,
-            "start": f_keep.get("起始时间"),
-            "drop": [r["record_id"] for r in others],
-        })
+        for ident, rows in buckets.items():
+            if len(rows) < 2:
+                continue          # 该保单只有一行 → 无需处理，原样保留
+
+            keep = pick_keep_same_policy(rows)
+            others = [r for r in rows if r["record_id"] != keep["record_id"]]
+            f_keep = keep.get("fields") or {}
+            st_keep = str(f_keep.get("状态", "") or "")
+
+            # 状态一致性校验：同为一份保单却状态矛盾 → 不自动删
+            statuses = set(str((r.get("fields") or {}).get("状态", "") or "") for r in rows)
+            if len(statuses) > 1:
+                conflicts.append({
+                    "key": key,
+                    "keep": keep["record_id"],
+                    "keep_status": st_keep,
+                    "statuses": sorted(statuses),
+                    "keep_span_days": round(
+                        (_to_ms(f_keep.get("起止时间")) - _to_ms(f_keep.get("起始时间"))) / 86400000.0, 1)
+                    if _to_ms(f_keep.get("起始时间")) and _to_ms(f_keep.get("起止时间")) else 0,
+                })
+                continue
+
+            patch = plan_merge(keep, others)
+            if patch:
+                patches.append((keep["record_id"], patch))
+            to_delete.extend(others)
+            kept_summary.append({
+                "id_no": key[1],
+                "keep": keep["record_id"],
+                "name": str(f_keep.get("姓名", "") or ""),
+                "status": st_keep,
+                "start": f_keep.get("起始时间"),
+                "drop": [r["record_id"] for r in others],
+            })
 
     return {
         "total": len(recs),
@@ -262,6 +334,7 @@ def build_plan(recs):
         "to_delete": to_delete,
         "patches": patches,
         "conflicts": conflicts,
+        "multi_policy": multi_policy,
         "kept": kept_summary,
     }
 
@@ -280,6 +353,15 @@ def print_plan(plan):
                 c["keep_span_days"], c["statuses"]))
         if len(plan["conflicts"]) > 10:
             print("   ... 其余 %d 组" % (len(plan["conflicts"]) - 10))
+
+    if plan.get("multi_policy"):
+        print("\nℹ️ 同一人多份保单（跨保单不删，各保单各留一行）: %d 组"
+              % len(plan["multi_policy"]))
+        for m in plan["multi_policy"][:5]:
+            print("   %s %s → %s" % (m["name"], m["id_no"],
+                                     [p[0] or "(无单号)" for p in m["policies"]]))
+        if len(plan["multi_policy"]) > 5:
+            print("   ... 其余 %d 组" % (len(plan["multi_policy"]) - 5))
 
     print("\n--- 姓名修正 / 字段补齐（%d 条）---" % len(plan["patches"]))
     for rid, patch in plan["patches"][:20]:

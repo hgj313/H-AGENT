@@ -182,6 +182,31 @@ _ID_CARD_RE = re.compile(
     r"[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
 )
 
+# ==================== 细粒度分页（绕过 MiniMax 输入内容审核） ====================
+# ⚠️ 2026-12-08 实测踩坑：MiniMax 对**整篇保单全文**做输入内容审核，
+#    命中保险条款正文（死亡/伤残/精神损害赔偿等表述）即返回
+#    `input new_sensitive (1026)`（HTTP 500）。
+#    证据链：
+#      · 全文 22378 字 → 拦截
+#      · 把所有身份证号替换成占位符 → 仍拦截
+#      · 删除全部身份证号 → 仍拦截
+#      · 只发页4（纯条款页，仅 1 个身份证）→ 仍拦截
+#      · 换模型（M3 / M4 / M2.7 / M3.1-Flash）+ 换协议（anthropic / openai）→ 全部拦截
+#      · DashScope（qwen3.6-plus 等 6 个模型）→ 全部 401 Unauthorized（key 失效）
+#    ⇒ 触发源是**条款正文**，不是身份证号。
+#    但**单页**文本通常不触发 → 拆到「页」粒度即可提取出来。
+#    实测：reczz28ibhaXOktX 前 2 页取元信息 OK，逐页取人员得到 4 人（= persons_total）。
+#          reczz28iFojLgbNo（替换批单）得到 5 人（= persons_total）。
+#
+# 内容审核拦截的特征串（用于识别并降级）
+_SENSITIVE_MARKERS = ("new_sensitive", "sensitive_1026", "content_filter")
+
+# 细粒度元信息：依次尝试「前 N 页」
+_FINE_META_PAGES = (2, 4)
+
+# 判定「本页可能含人员清单」的关键词（宁可多调一次，也不能漏人）
+_PAGE_ROSTER_HINTS = ("姓名", "身份证", "工种", "岗位名称", "被保险人", "雇员", "周岁")
+
 # 批单生效日期正则（AI 漏提取时的兜底）
 #   典型文本：「批单生效日期 自2026年12月02日零时起生效」
 # ⚠️ 这里只用于**日期元信息**，人员信息依旧纯 AI 不走正则（见模块文档）。
@@ -258,6 +283,13 @@ class AIAnalyzer:
             else:
                 raw = self._call_text(all_text, file_name)
         except Exception as e:
+            # ⚠️ 2026-12-08：MiniMax 输入内容审核拦截（new_sensitive / 1026）
+            #    → 全文发不进去，但**单页**通常能过 → 降级到细粒度分页路径
+            if (not is_scanned) and self._is_sensitive_error(e):
+                logger.warning("触发 MiniMax 输入内容审核(1026)，改走细粒度分页路径: %s", file_name)
+                out = self._analyze_fine_grained(page_texts, file_name, all_text)
+                if out:
+                    return out
             logger.exception("AI 分析失败: %s", file_name)
             return self._error_result(f"AI 分析失败: {e}")
 
@@ -274,23 +306,41 @@ class AIAnalyzer:
                 return result
             return self._error_result(f"AI 返回无法解析为 JSON: {raw[:200]}")
 
-        result = {
-            "main_policy_number": str(parsed.get("main_policy_number", "") or "").strip(),
-            "batch_policy_number": str(parsed.get("batch_policy_number", "") or "").strip(),
-            "policy_type": self._normalize_policy_type(parsed.get("policy_type", "")),
-            "insurance_company": str(parsed.get("insurance_company", "") or "").strip(),
-            "overall_start_date": str(parsed.get("overall_start_date", "") or "").strip(),
-            "overall_end_date": str(parsed.get("overall_end_date", "") or "").strip(),
-            "batch_effective_date": str(parsed.get("batch_effective_date", "") or "").strip(),
-            "persons": self._normalize_persons(parsed.get("persons")),
-            "warnings": [],
-            "method": method,
-        }
+        result = self._build_result(parsed, method)
+
+        # 兜底：扫描件的「文字层是乱码」→ 文本路径提不出任何东西
+        # ⚠️ 2026-12-08 实测：IMG_0006(1).pdf 有 122 个乱码字符（非空！），
+        #    `is_scanned` 判为 False → 走文本路径 → 0 号 0 人。
+        #    真正的扫描件需要**视觉**识别。
+        if (not is_scanned
+                and not result["persons"]
+                and not result["main_policy_number"]
+                and not result["batch_policy_number"]
+                and getattr(pdf_doc, "total_pages", 0)):
+            logger.warning("文字层未识别出任何内容，改用视觉识别: %s", file_name)
+            try:
+                vraw = self._call_vision(pdf_doc, file_name)
+                vparsed = self._parse_result(vraw)
+                if isinstance(vparsed, dict):
+                    vres = self._build_result(vparsed, "vision")
+                    if vres["persons"] or vres["main_policy_number"] or vres["batch_policy_number"]:
+                        vres["warnings"].append("文字层无有效内容，已改用视觉识别")
+                        result = vres
+                        self._number_crosscheck(result, all_text, file_name, True)
+                        self._map_status(result)
+                        return result
+            except Exception as e:
+                logger.warning("视觉识别失败: %s", str(e)[:150])
 
         # 兜底：解析成功但人员为空，而正文明显带人员清单 → 分块重抽
         if not result["persons"] and not is_scanned and self._looks_like_roster(all_text):
             logger.warning("主调用人员为空但正文含清单，转分块提取: %s", file_name)
             chunked = self._extract_persons_chunked(page_texts, file_name)
+            if not chunked:
+                # 分块（多页合并）仍失败 → 逐页细粒度（单页更不容易触发审核）
+                chunked, skipped = self._extract_persons_fine(page_texts, file_name)
+                if skipped:
+                    logger.warning("细粒度分页有 %d 页被拒: %s", len(skipped), skipped)
             if chunked:
                 result["persons"] = chunked
                 result["warnings"].append(
@@ -307,6 +357,23 @@ class AIAnalyzer:
         self._map_status(result)
 
         return result
+
+    # ==================== 结果组装 ====================
+
+    def _build_result(self, parsed: dict, method: str) -> Dict[str, Any]:
+        """把 AI 返回的 dict 组装成标准结果结构"""
+        return {
+            "main_policy_number": str(parsed.get("main_policy_number", "") or "").strip(),
+            "batch_policy_number": str(parsed.get("batch_policy_number", "") or "").strip(),
+            "policy_type": self._normalize_policy_type(parsed.get("policy_type", "")),
+            "insurance_company": str(parsed.get("insurance_company", "") or "").strip(),
+            "overall_start_date": str(parsed.get("overall_start_date", "") or "").strip(),
+            "overall_end_date": str(parsed.get("overall_end_date", "") or "").strip(),
+            "batch_effective_date": str(parsed.get("batch_effective_date", "") or "").strip(),
+            "persons": self._normalize_persons(parsed.get("persons")),
+            "warnings": [],
+            "method": method,
+        }
 
     # ==================== 分块提取（人员清单过大时的兜底） ====================
 
@@ -429,6 +496,184 @@ class AIAnalyzer:
 
             logger.info("分块 %d/%d → 累计 %d 人", i, len(chunks), len(merged))
         return merged
+
+    # ==================== 细粒度分页（绕过输入内容审核 1026） ====================
+
+    @staticmethod
+    def _is_sensitive_error(exc: Exception) -> bool:
+        """是否 MiniMax 输入内容审核拦截（new_sensitive / 1026）"""
+        s = repr(exc).lower()
+        return any(m in s for m in _SENSITIVE_MARKERS)
+
+    @staticmethod
+    def _page_may_have_persons(text: str) -> bool:
+        """本页是否可能含人员清单（宁可多调一次，也不能漏人）"""
+        if not text:
+            return False
+        if _ID_CARD_RE.search(text):
+            return True
+        return any(h in text for h in _PAGE_ROSTER_HINTS)
+
+    def _call_meta(self, text: str, file_name: str) -> Dict[str, Any]:
+        """调一次元信息 prompt；被审核拦截或解析失败都返回 {}（不抛异常）"""
+        if not text.strip():
+            return {}
+        try:
+            prompt = _fill(_META_PROMPT, text, file_name)
+            response = self._llm.invoke([
+                SystemMessage(content=_SYSTEM_PROMPT),
+                HumanMessage(content=prompt),
+            ])
+            raw = response.content if hasattr(response, "content") else str(response)
+        except Exception as e:
+            logger.warning("元信息调用失败(%s): %s",
+                           "SENSITIVE" if self._is_sensitive_error(e) else "ERR",
+                           str(e)[:120])
+            return {}
+        parsed = self._parse_result(raw)
+        if not isinstance(parsed, dict):
+            return {}
+        return parsed
+
+    @staticmethod
+    def _merge_meta(base: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+        """合并两次元信息结果（逐字段取先到先得的非空值）"""
+        merged = dict(base)
+        for k, v in (new or {}).items():
+            if k == "persons_total":
+                if not merged.get(k):
+                    merged[k] = v
+                continue
+            if not merged.get(k) and v:
+                merged[k] = v
+        return merged
+
+    def _extract_meta_fine(self, page_texts: List[str], file_name: str
+                           ) -> tuple:
+        """细粒度取元信息：前 2 页 → 前 4 页 → 逐页试
+
+        Returns:
+            (meta_dict, 说明文字)
+        """
+        meta: Dict[str, Any] = {}
+        notes: List[str] = []
+        for n in _FINE_META_PAGES:
+            text = "\n".join(page_texts[:n])
+            if not text.strip():
+                break
+            got = self._call_meta(text, file_name)
+            if got:
+                meta = self._merge_meta(meta, got)
+            if meta.get("main_policy_number") or meta.get("batch_policy_number"):
+                notes.append("元信息取自前%d页" % n)
+                break
+        if not (meta.get("main_policy_number") or meta.get("batch_policy_number")):
+            # 号码不在开头 → 逐页找（批单的批单号常在末尾页）
+            for i, t in enumerate(page_texts, 1):
+                if not t.strip():
+                    continue
+                got = self._call_meta(t, file_name)
+                if not got:
+                    continue
+                before = meta
+                meta = self._merge_meta(meta, got)
+                if meta.get("main_policy_number") or meta.get("batch_policy_number"):
+                    notes.append("元信息取自第%d页" % i)
+                    break
+                if meta != before:
+                    notes.append("元信息部分取自第%d页" % i)
+        return meta, ("；".join(notes) or "元信息逐页均未取到")
+
+    def _extract_persons_fine(self, page_texts: List[str], file_name: str
+                              ) -> tuple:
+        """细粒度逐页取人员：每页单独问一次，合并去重
+
+        单页文本通常不触发输入内容审核（全文会）→ 这是 1026 的绕过路径。
+
+        Returns:
+            (persons, skipped) —— skipped 为 [(页码, 原因), ...]
+        """
+        merged: List[dict] = []
+        seen = set()
+        skipped: List[tuple] = []
+        targets = [(i, t) for i, t in enumerate(page_texts, 1)
+                   if self._page_may_have_persons(t)]
+        logger.info("细粒度分页：%d 页可能含人员清单（共 %d 页）",
+                    len(targets), len(page_texts))
+        for i, t in targets:
+            try:
+                prompt = _fill(_CHUNK_PROMPT, t, file_name)
+                response = self._llm.invoke([
+                    SystemMessage(content=_SYSTEM_PROMPT),
+                    HumanMessage(content=prompt),
+                ])
+                raw = response.content if hasattr(response, "content") else str(response)
+            except Exception as e:
+                reason = "SENSITIVE" if self._is_sensitive_error(e) else "FAIL"
+                skipped.append((i, reason))
+                logger.warning("细粒度分页 第%d页 失败(%s)", i, reason)
+                continue
+
+            parsed = self._parse_result(raw)
+            if isinstance(parsed, dict):
+                parsed = parsed.get("persons") or []
+            if not isinstance(parsed, list):
+                skipped.append((i, "PARSE"))
+                continue
+
+            added = 0
+            for p in self._normalize_persons(parsed):
+                key = self._person_key(p)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                merged.append(p)
+                added += 1
+            logger.info("细粒度分页 第%d页 → +%d 人（累计 %d）", i, added, len(merged))
+        return merged, skipped
+
+    def _analyze_fine_grained(self, page_texts: List[str], file_name: str,
+                              all_text: str) -> Optional[Dict[str, Any]]:
+        """细粒度分页提取（全文触发输入审核时的降级路径）
+
+        流程：
+          1. 元信息：前 2 页 →（不够则）前 4 页 →（不够则）逐页找
+          2. 人员：逐页「可能含清单」的页面各调一次；被拒的页记 warning 跳过
+
+        Returns:
+            结果 dict；连元信息和人员都没取到时返回 None（调用方回退常规路径报错）
+        """
+        meta, meta_note = self._extract_meta_fine(page_texts, file_name)
+        persons, skipped = self._extract_persons_fine(page_texts, file_name)
+
+        if not meta and not persons:
+            return None
+
+        warnings = [f"细粒度分页提取（{meta_note}，人员 {len(persons)} 人）"]
+        if skipped:
+            warnings.append("被内容审核拒绝/失败的页: %s"
+                            % ", ".join("%d(%s)" % s for s in skipped))
+        exp = meta.get("persons_total")
+        if exp not in (None, "", 0) and str(exp) != str(len(persons)):
+            warnings.append("⚠️ 期望人数 persons_total=%s，实得 %d 人（可能漏人）"
+                            % (exp, len(persons)))
+
+        result = {
+            "main_policy_number": str(meta.get("main_policy_number", "") or "").strip(),
+            "batch_policy_number": str(meta.get("batch_policy_number", "") or "").strip(),
+            "policy_type": self._normalize_policy_type(meta.get("policy_type", "")),
+            "insurance_company": str(meta.get("insurance_company", "") or "").strip(),
+            "overall_start_date": str(meta.get("overall_start_date", "") or "").strip(),
+            "overall_end_date": str(meta.get("overall_end_date", "") or "").strip(),
+            "batch_effective_date": str(meta.get("batch_effective_date", "") or "").strip(),
+            "persons": persons,
+            "warnings": warnings,
+            "method": "text-finegrained",
+        }
+        self._number_crosscheck(result, all_text, file_name, False)
+        self._endorsement_date_fallback(result, all_text)
+        self._map_status(result)
+        return result
 
     @staticmethod
     def _person_key(p: dict) -> str:

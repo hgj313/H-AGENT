@@ -385,6 +385,94 @@ class TestDedupWorkers(unittest.TestCase):
         self.assertFalse(dw._is_suspicious_name("唐远洪"))
 
 
+class TestBuildPlanMultiPolicy(unittest.TestCase):
+    """回归防护：同一个人的**不同保单**不得被当成重复行删掉
+
+    2026-12-08 实测：53 组「同证件号多行」里，
+    只有 18 组是内容完全相同的真重复；
+    13 组是「同一人多份保单」（李光亮 9 月单 …162 + 10 月单 …182；
+    太保 FT0017BM 与 FN008VJV 并存），是合法历史，删了就丢数据。
+    另有 22 组状态矛盾（旧单失效 / 新单正常），也不能删。
+    """
+
+    D = 86400000
+
+    def _rec(self, rid, id_no, policy, batch="", start=None, end=None, status="正常"):
+        f = {"姓名": "张三", "证件号码": id_no, "保单号": policy,
+             "批单号": batch, "状态": status}
+        if start is not None:
+            f["起始时间"] = start
+        if end is not None:
+            f["起止时间"] = end
+        return {"record_id": rid, "fields": f}
+
+    def test_policy_identity_distinguishes_policy_number(self):
+        a = {"保单号": "P1", "批单号": "", "起始时间": 1000, "起止时间": 2000}
+        b = {"保单号": "P2", "批单号": "", "起始时间": 1000, "起止时间": 2000}
+        self.assertNotEqual(dw.policy_identity(a), dw.policy_identity(b))
+
+    def test_policy_identity_distinguishes_batch_no(self):
+        a = {"保单号": "P1", "批单号": "B1", "起始时间": 1000, "起止时间": 2000}
+        b = {"保单号": "P1", "批单号": "B2", "起始时间": 1000, "起止时间": 2000}
+        self.assertNotEqual(dw.policy_identity(a), dw.policy_identity(b))
+
+    def test_policy_identity_same_when_all_equal(self):
+        a = {"保单号": "P1", "批单号": "B1", "起始时间": 1000, "起止时间": 2000}
+        b = {"保单号": "P1", "批单号": "B1", "起始时间": 1000, "起止时间": 2000}
+        self.assertEqual(dw.policy_identity(a), dw.policy_identity(b))
+
+    def test_identical_rows_are_deduped(self):
+        """同证件号 + 同保单 + 同期间 → 真重复，删到只剩一条"""
+        recs = [
+            self._rec("r1", "X1", "P1", start=1000, end=2000),
+            self._rec("r2", "X1", "P1", start=1000, end=2000),
+        ]
+        plan = dw.build_plan(recs)
+        self.assertEqual(len(plan["to_delete"]), 1)
+        self.assertEqual(len(plan["kept"]), 1)
+
+    def test_different_policy_never_deleted(self):
+        """同一人两份不同保单 → 各留一行，一条都不删"""
+        recs = [
+            self._rec("r1", "X1", "P1", start=1000, end=2000),
+            self._rec("r2", "X1", "P2", start=3000, end=4000),
+        ]
+        plan = dw.build_plan(recs)
+        self.assertEqual(plan["to_delete"], [], "跨保单绝不能删")
+        self.assertEqual(len(plan["multi_policy"]), 1)
+
+    def test_mixed_case_dedupes_within_policy_only(self):
+        """P1 有 2 条重复 + P2 只有 1 条 → 只删 P1 的 1 条"""
+        recs = [
+            self._rec("a1", "X1", "P1", start=1000, end=2000),
+            self._rec("a2", "X1", "P1", start=1000, end=2000),
+            self._rec("b1", "X1", "P2", start=3000, end=4000),
+        ]
+        plan = dw.build_plan(recs)
+        self.assertEqual([r["record_id"] for r in plan["to_delete"]], ["a1"])
+        remaining = {r["record_id"] for r in recs} - {r["record_id"] for r in plan["to_delete"]}
+        self.assertEqual(remaining, {"a2", "b1"})
+
+    def test_status_conflict_within_same_policy_is_skipped(self):
+        """同一份保单却一条失效一条正常 → 状态矛盾，跳过等人工"""
+        recs = [
+            self._rec("r1", "X1", "P1", start=1000, end=2000, status="失效"),
+            self._rec("r2", "X1", "P1", start=1000, end=2000, status="正常"),
+        ]
+        plan = dw.build_plan(recs)
+        self.assertEqual(plan["to_delete"], [])
+        self.assertEqual(len(plan["conflicts"]), 1)
+
+    def test_keeps_normal_row_over_expired(self):
+        """重复行里优先留「状态=正常」的那条"""
+        recs = [
+            self._rec("exp", "X1", "P1", start=1000, end=2000, status="失效"),
+            self._rec("nor", "X1", "P1", start=1000, end=2000, status="正常"),
+        ]
+        keep = dw.pick_keep_same_policy(recs)
+        self.assertEqual(keep["record_id"], "nor")
+
+
 class TestTextValue(unittest.TestCase):
     def test_plain_string(self):
         self.assertEqual(text_value("张三"), "张三")

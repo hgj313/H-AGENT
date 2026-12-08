@@ -166,6 +166,52 @@ class TestPolicyPeriodResolver(unittest.TestCase):
         self.assertEqual(p.source, "library", "批单行不应作为主保单期间来源")
         self.assertEqual(p.start_date, "2026-11-29")
 
+    def test_many_consistent_batch_rows_used_as_main_period(self):
+        """多条批单行期间**完全一致** → 可作为主保单期间来源
+
+        2026-12-08 实测：主保单 6130101040320260000001 在「保险单」表里
+        没有干净的主保单行，只有 7 条批单行（-097/-108/-112/-116/-118/-119），
+        起止全部是 2026-01-15 ~ 2027-01-14（即主保单期间）。
+        原实现把批单行整体排除 → 只能回退到工人表，拿到「批单生效日」
+        （2026-12-02）→ 期间算错。
+        """
+        feishu = []
+        for suf in ("097", "108", "112", "116", "118", "119"):
+            feishu.append({
+                "record_id": "rec%s" % suf,
+                "fields": {
+                    "保险单号": "6130101040320260000001",
+                    "批单号": "6130101040320260000001-%s" % suf,
+                    "保单类型": "批单",
+                    "起始时间": to_date_millis("2026-01-15"),
+                    "起止时间": to_date_millis("2027-01-14"),
+                },
+            })
+        r = self._resolver(main_records=[], feishu_records=feishu)
+        p = r.resolve("6130101040320260000001")
+        self.assertEqual(p.source, "feishu")
+        self.assertEqual(p.start_date, "2026-01-15")
+        self.assertEqual(p.end_date, "2027-01-14")
+
+    def test_single_batch_row_still_not_trusted(self):
+        """只有 1 条批单行时仍不可信（起止可能是批单生效日）→ 不采用"""
+        r = self._resolver(
+            main_records=[],
+            feishu_records=[{
+                "record_id": "recOnly",
+                "fields": {
+                    "保险单号": "6130101040320260000099",
+                    "批单号": "6130101040320260000099-001",
+                    "保单类型": "批单",
+                    "起始时间": to_date_millis("2026-12-02"),
+                    "起止时间": to_date_millis("2027-01-14"),
+                },
+            }],
+        )
+        p = r.resolve("6130101040320260000099")
+        # 飞书/本地库都没有权威期间 → 不应返回 feishu 的单条批单值
+        self.assertNotEqual(p.source, "feishu")
+
     def test_resolve_by_batch_number(self):
         """只给批单号 → 也能解析到主保单期间"""
         r = self._resolver(

@@ -14,6 +14,14 @@
 1. **飞书「保险单」表**（`tblo8TZFs2eDqtXZ`）
    —— 主保单自己被分析时，会把「起始时间/起止时间」写进这张表，
       是最权威、最实时的数据源。
+   ⚠️ **批单行也要算进来**（2026-12-08 修正）：这张表的批单行，
+      其起止时间填的就是**该主保单的保险期间**
+      （例：主保单 `6130101040320260000001` 的批单 `-114/-116/-119`
+        起止全部是 `2026-01-15 ~ 2027-01-14`，与主保单期间一致）。
+      早期版本把批单行整体排除，导致只能回退到「工人保险清单」——
+      而工人表的批单行口径是「起始 = 批单生效日」（如 `2026-12-02`），
+      **不是**主保单期间 → 期间错。
+      现在批单行按 `(起, 止)` 配对计票取**众数**，主保单行仍优先。
 2. **本地保单库索引** `policy_library/index_main.json`
    —— 离线快照，428 条主保单，含 `start_date` / `end_date`。
       飞书表里还没有该主保单（或期间尚未回写）时兜底。
@@ -61,6 +69,13 @@ _FEISHU_TTL = 1800
 
 # 本地索引文件 mtime 签名（变化即重载）
 _INDEX_SIG_TTL = 60.0
+
+# 「保险单」表的**批单行**能否作为主保单期间来源：至少要有几条一致的批单行
+# 才可信。单条批单行的起止可能填的是「批单生效日」而非主保单期间（口径不定），
+# 不足以当权威来源 → 交给本地库 / 工人表兜底。
+# 依据：主保单 6130101040320260000001 的 7 条批单行起止**完全一致**
+# （2026-01-15 ~ 2027-01-14），而单个批单的场景（如测试样例）不可靠。
+_BATCH_ROW_MIN_VOTES = 2
 
 
 def millis_to_date_str(ms: Any) -> str:
@@ -342,6 +357,8 @@ class PolicyPeriodResolver:
             from .writer import text_value
 
             fmap: Dict[str, Dict[str, str]] = {}
+            # 批单行按 (起,止) 配对计票 —— 见下方说明
+            batch_pairs: Dict[str, Dict[str, int]] = {}
             for rec in recs:
                 f = rec.get("fields") or {}
                 main_no = text_value(f.get(POLICY_NO_FIELD))
@@ -353,13 +370,40 @@ class PolicyPeriodResolver:
                 end = millis_to_date_str(f.get(POLICY_END_FIELD))
                 if not start and not end:
                     continue
-                # 只有「主保单行」（无批单号）才作为主保单期间来源
-                if batch_no or ptype == "批单":
+                if start and end and start > end:
+                    continue          # 明显异常的行，丢弃
+                # 「主保单行」（无批单号）最干净，直接作为来源
+                if not batch_no and ptype != "批单":
+                    prev = fmap.get(main_no)
+                    if prev and (prev.get("start_date") or prev.get("end_date")):
+                        continue
+                    fmap[main_no] = {"start_date": start, "end_date": end}
                     continue
-                prev = fmap.get(main_no)
-                if prev and (prev.get("start_date") or prev.get("end_date")):
+                # ⚠️ 2026-12-08 修正：
+                #   原实现在这里直接 `continue` —— 把批单行**整体排除**在主保单期间来源之外。
+                #   但「保险单」表的批单行，其起止时间填的就是**该主保单的保险期间**
+                #   （例：主保单 6130101040320260000001 的批单 -114/-116/-119
+                #     起止全部是 2026-01-15 ~ 2027-01-14，与主保单期间一致）。
+                #   排除后只能回退到「工人保险清单」，而工人表的批单行口径是
+                #   「起始 = 批单生效日」（如 2026-12-02），**不是**主保单期间 → 期间错。
+                #   故改为：批单行按 (起,止) 配对计票，取众数作为该主保单的期间。
+                key = "%s|%s" % (start, end)
+                batch_pairs.setdefault(main_no, {})
+                batch_pairs[main_no][key] = batch_pairs[main_no].get(key, 0) + 1
+
+            for main_no, pairs in batch_pairs.items():
+                if main_no in fmap:
+                    continue          # 已有干净的主保单行，不用批单行
+                # 票数最多的配对；票数相同时取 key 字典序最小（结果稳定可复现）
+                best = min(pairs.items(), key=lambda kv: (-kv[1], kv[0]))
+                votes = best[1]
+                if votes < _BATCH_ROW_MIN_VOTES:
+                    # 只有 1 条批单行 → 无法判断它的起止到底是「主保单期间」
+                    # 还是「批单生效日」，不足以作为权威来源，交给本地库/工人表兜底。
+                    logger.debug("主保单 %s 仅 1 条批单行，期间存疑，跳过", main_no)
                     continue
-                fmap[main_no] = {"start_date": start, "end_date": end}
+                s, e = best[0].split("|", 1)
+                fmap[main_no] = {"start_date": s, "end_date": e}
 
             self._feishu_map = fmap
             self._feishu_loaded_at = now

@@ -8,13 +8,19 @@
              → 回写「工人保险清单」表（人员，按「姓名+证件号」替换）
 
 关键设计：
-1. 「保险单号是否为空」是天然的「是否已处理」标记 —— 已填则跳过，不重复分析。
+1. **是否已处理**不再只看「保险单号是否为空」（2026-12-08 修复）：
+   旧逻辑「保险单号非空 → 跳过」会让「有单号但缺 保单类型/起始时间/起止时间」
+   的记录**永远**得不到补齐（实测 7 条卡了 4 天）。
+   现在改为：无保险单号 → 处理；状态文件标记 `incomplete` → 重试（上限 3 轮）。
 2. 状态文件记录失败重试次数，连续失败 MAX_ATTEMPTS 次后放弃并告警，防无限重试。
-3. 不补历史：已填保险单号的历史记录一律跳过。
+3. 不补历史：没有 `incomplete` 标记的已填单号记录一律跳过（不触发 LLM 调用）。
 4. **批单补期间**（2026-12-04）：批单 PDF 里没有保险期间 → 用主保单号查主保单
    （`policy_analysis/policy_period.py`），主保单期间取自「保险单」表或本地保单库索引。
 5. **无效附件不刷屏**（2026-12-04）：AI 提取 0 号 0 人 → 判为确定性失败并计入
    attempts，连续 3 次后放弃（此前会每 30s 无限重试、白烧 LLM 额度）。
+6. **内容审核降级**（2026-12-08）：MiniMax 对整篇保单全文做输入审核，
+   命中条款正文即返回 `input new_sensitive (1026)` → `ai_analyzer` 自动降级到
+   「逐页细粒度提取」（单页通常不触发拦截）。
 """
 
 import json
@@ -31,6 +37,10 @@ from .config import (
     INSURANCE_POLICY_TABLE,
     ATTACHMENT_FIELD,
     POLICY_NO_FIELD,
+    BATCH_NO_FIELD,
+    POLICY_TYPE_FIELD,
+    POLICY_START_FIELD,
+    POLICY_END_FIELD,
     POLL_INTERVAL,
     PROCESSED_STATE_PATH,
     LOG_PATH,
@@ -44,6 +54,12 @@ from .policy_period import PolicyPeriodResolver
 logger = logging.getLogger("policy_analysis")
 
 MAX_ATTEMPTS = 3
+
+# 「字段仍缺失」的记录最多重试几轮
+# ⚠️ 2026-12-08 新增：批单的止期来自「主保单期间」，若主保单 PDF 还没被上传，
+#    止期就永远补不上 → 若无限重试，每 30s 白烧一次 LLM 额度。
+#    故设上限，达上限后停止并告警，等人工/主保单到位后再处理。
+INCOMPLETE_MAX_ATTEMPTS = 3
 
 # 额度/限流类临时错误的全局熔断时长（秒）
 # ⚠️ 2026-11-30 实测踩坑：MiniMax Token Plan 额度耗尽返回
@@ -159,6 +175,61 @@ class PolicyWatcher:
         # 若不去重会无限刷同样的 WARNING 把日志淹掉（2026-12-08 实测每轮 11 条）
         self._gave_up_warned = set()
 
+    # ==================== 待处理判定 ====================
+
+    @staticmethod
+    def _fingerprint(record: dict) -> str:
+        """记录指纹：record_id + 首个附件的 file_token"""
+        fields = record.get("fields") or {}
+        atts = fields.get(ATTACHMENT_FIELD) or []
+        file_token = atts[0].get("file_token", "") if atts else ""
+        return "%s:%s" % (record.get("record_id", ""), file_token)
+
+    @staticmethod
+    def _missing_policy_fields(result: dict) -> list:
+        """本次提取后「保险单」表仍缺的字段名列表"""
+        missing = []
+        if not result.get("main_policy_number"):
+            missing.append(POLICY_NO_FIELD)
+        if not result.get("policy_type"):
+            missing.append(POLICY_TYPE_FIELD)
+        if not result.get("overall_start_date"):
+            missing.append(POLICY_START_FIELD)
+        if not result.get("overall_end_date"):
+            missing.append(POLICY_END_FIELD)
+        if result.get("policy_type") == "批单" and not result.get("batch_policy_number"):
+            missing.append(BATCH_NO_FIELD)
+        return missing
+
+    def _needs_work(self, record: dict) -> bool:
+        """该记录是否还需要处理
+
+        规则（2026-12-08 修复）
+        ----------------------
+        - 无附件 → 不处理
+        - **无保险单号** → 从未提取过 → 必须处理
+        - 有保险单号，但状态文件标记 `incomplete`（上次提取后字段仍缺）→ 重试
+          （旧逻辑只看「保险单号非空」→ 这类记录永远被跳过，字段永远补不齐）
+        - 否则 → 已完整处理过 → 跳过
+        """
+        fields = record.get("fields") or {}
+        if not fields.get(ATTACHMENT_FIELD):
+            return False
+        if not fields.get(POLICY_NO_FIELD):
+            return True
+        fingerprint = self._fingerprint(record)
+        st = self._state.get(fingerprint) or {}
+        if not st.get("incomplete"):
+            return False
+        inc = st.get("incomplete_attempts", 0)
+        if inc >= INCOMPLETE_MAX_ATTEMPTS:
+            if fingerprint not in self._gave_up_warned:
+                self._gave_up_warned.add(fingerprint)
+                logger.warning("记录 %s 字段仍缺失 %s，重试 %d 次后停止（需人工处理）",
+                               fingerprint, st.get("missing"), inc)
+            return False
+        return True
+
     def _process_record(self, record: dict) -> None:
         record_id = record["record_id"]
         fields = record.get("fields") or {}
@@ -256,13 +327,24 @@ class PolicyWatcher:
                 if result["persons"]:
                     self._writer.write_persons(result["persons"], result)
 
-                self._state[fingerprint] = {
+                # 记录哪些字段仍缺失 → 下一轮轮询继续重试
+                # ⚠️ 2026-12-08 修复：旧逻辑只要「保险单号」非空就永远跳过，
+                #    导致「有单号但缺 保单类型/起止时间」的记录永远补不齐。
+                missing = self._missing_policy_fields(result)
+                entry = {
                     "done": True,
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "policy_number": result["main_policy_number"],
                     "batch_policy_number": result["batch_policy_number"],
                     "persons": len(result["persons"]),
                 }
+                if missing:
+                    entry["incomplete"] = True
+                    entry["missing"] = missing
+                    entry["incomplete_attempts"] = st.get("incomplete_attempts", 0) + 1
+                    logger.warning("记录 %s 字段仍缺失 %s（已重试 %d 次）",
+                                   fingerprint, missing, entry["incomplete_attempts"])
+                self._state[fingerprint] = entry
             finally:
                 # 清理临时文件
                 try:
@@ -375,12 +457,11 @@ class PolicyWatcher:
 
         pending = 0
         for record in records:
-            fields = record.get("fields") or {}
-            policy_no = fields.get(POLICY_NO_FIELD)
-            if policy_no:
-                continue  # 已提取过，跳过
-            if not fields.get(ATTACHMENT_FIELD):
-                continue  # 无附件
+            # ⚠️ 2026-12-08 修复：旧逻辑「保险单号非空就跳过」→
+            #    「有单号但缺 保单类型/起始时间/起止时间」的记录永远不会被处理。
+            #    现在改为按「字段完整性 + 状态文件 incomplete 标记」判定。
+            if not self._needs_work(record):
+                continue
             pending += 1
             self._process_record(record)
 
