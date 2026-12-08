@@ -123,5 +123,41 @@ class TestAttemptsAccounting(unittest.TestCase):
         self.assertGreater(quota_until, 0, "额度错误应触发全局熔断")
 
 
+class TestGaveUpLogDedup(unittest.TestCase):
+    """放弃是终态：每 30s 轮询重复扫到同一记录，WARNING 只应打印一次"""
+
+    def _watcher(self, attempts_entry):
+        w = W.PolicyWatcher.__new__(W.PolicyWatcher)   # 不跑 __init__（免依赖 client/LLM）
+        w._state = {"recA:tk1": attempts_entry}
+        w._gave_up_warned = set()
+        return w
+
+    def _record(self):
+        return {
+            "record_id": "recA",
+            "fields": {W.ATTACHMENT_FIELD: [
+                {"file_token": "tk1", "name": "a.pdf", "url": "http://example/a.pdf"}]},
+        }
+
+    def test_deterministic_gave_up_warns_once(self):
+        w = self._watcher({"failed": True, "attempts": W.MAX_ATTEMPTS})
+        rec = self._record()
+        with self.assertLogs("policy_analysis", level="WARNING") as cap:
+            for _ in range(3):
+                w._process_record(rec)
+        gave_up = [r for r in cap.records if "放弃" in r.getMessage()]
+        self.assertEqual(len(gave_up), 1, "同一放弃记录只应告警一次，否则每 30s 刷屏")
+
+    def test_transient_gave_up_warns_once(self):
+        w = self._watcher({"failed": True, "transient": True,
+                           "attempts": 0, "transient_attempts": W.TRANSIENT_MAX})
+        rec = self._record()
+        with self.assertLogs("policy_analysis", level="WARNING") as cap:
+            for _ in range(3):
+                w._process_record(rec)
+        gave_up = [r for r in cap.records if "放弃" in r.getMessage()]
+        self.assertEqual(len(gave_up), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

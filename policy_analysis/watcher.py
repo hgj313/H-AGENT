@@ -5,7 +5,7 @@
     下载附件 → AI 分析（MiniMax 纯 AI + 保单号正则交叉校验）
              → 补齐保险期间（批单 → 用保单号查主保单的起止时间）
              → 回写「保险单」表（保险单号/批单号/保单类型/起始时间/起止时间）
-             → 回写「工人保险清单」表（人员，纯新增）
+             → 回写「工人保险清单」表（人员，按「姓名+证件号」替换）
 
 关键设计：
 1. 「保险单号是否为空」是天然的「是否已处理」标记 —— 已填则跳过，不重复分析。
@@ -155,6 +155,9 @@ class PolicyWatcher:
         self._state = _load_state()
         # 额度熔断截止时间戳（0 = 未熔断）
         self._quota_until = 0.0
+        # 已放弃记录的告警去重集合：放弃是**终态**，每 30s 轮询都会重新扫到，
+        # 若不去重会无限刷同样的 WARNING 把日志淹掉（2026-12-08 实测每轮 11 条）
+        self._gave_up_warned = set()
 
     def _process_record(self, record: dict) -> None:
         record_id = record["record_id"]
@@ -176,11 +179,15 @@ class PolicyWatcher:
         # ⚠️ 只有**确定性失败**才消耗 attempts；临时错误（额度/网络）不消耗，
         #    否则额度恢复后记录仍会被永久放弃（2026-11-30 实测踩坑）
         if attempts >= MAX_ATTEMPTS and not transient:
-            logger.warning("记录 %s 已连续失败 %d 次，放弃（需人工处理）", fingerprint, MAX_ATTEMPTS)
+            if fingerprint not in self._gave_up_warned:
+                self._gave_up_warned.add(fingerprint)
+                logger.warning("记录 %s 已连续失败 %d 次，放弃（需人工处理）", fingerprint, MAX_ATTEMPTS)
             return
         if transient and st.get("transient_attempts", 0) >= TRANSIENT_MAX:
-            logger.warning("记录 %s 临时性失败已达 %d 次，放弃（需人工处理）",
-                           fingerprint, st.get("transient_attempts"))
+            if fingerprint not in self._gave_up_warned:
+                self._gave_up_warned.add(fingerprint)
+                logger.warning("记录 %s 临时性失败已达 %d 次，放弃（需人工处理）",
+                               fingerprint, st.get("transient_attempts"))
             return
 
         if not att_url:
