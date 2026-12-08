@@ -479,14 +479,19 @@ class PolicyWatcher:
         pending = roster_gate.load_pending()
         self._pending = pending
         if not pending:
+            self._pending_key = None
             return
 
         due = roster_gate.due_keys(pending)
         if not due:
             earliest = min((str((e or {}).get("start_date") or "")
                             for e in pending.values()), default="-")
-            logger.info("人员入库暂存中：%d 条未到起始时间（最早 %s）",
-                        len(pending), earliest)
+            # 同一状态只打一次：未来保单可能挂起几个月，若每 30s 打一行会把日志刷爆
+            key = (len(pending), earliest)
+            if key != getattr(self, "_pending_key", None):
+                logger.info("人员入库暂存中：%d 条未到起始时间（最早 %s）",
+                            len(pending), earliest)
+                self._pending_key = key
             return
 
         changed = False
@@ -527,6 +532,7 @@ class PolicyWatcher:
 
         self._pending = pending
         if changed:
+            self._pending_key = None
             roster_gate.save_pending(pending)
 
     def run_once(self) -> None:
