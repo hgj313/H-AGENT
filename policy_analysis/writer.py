@@ -159,6 +159,24 @@ def text_value(raw: Any) -> str:
     return str(raw).strip()
 
 
+def normalize_worker_policy_type(policy_info: Dict[str, Any]) -> str:
+    """「工人保险清单」表的「保单类型」取值：`主保单` / `批单`
+
+    ⚠️ 不能直接透传 AI 原值（2026-12-10 实测脏数据）：
+       AI 对利宝 / 太保等保单常返回 "保单"，而本表口径是 "主保单"
+       （文本字段 type=1，与「保险单」表的单选 "保单"/"批单" 不同）。
+       透传会让表里同时出现 "保单" 和 "主保单" 两种值，筛选/统计口径分裂。
+
+    判定顺序：有批单号 → 批单；AI 明确说批单 → 批单；其余 → 主保单。
+    """
+    if str(policy_info.get("batch_policy_number") or "").strip():
+        return "批单"
+    t = str(policy_info.get("policy_type") or "").strip()
+    if t in ("批单", "endorsement", "batch"):
+        return "批单"
+    return "主保单"
+
+
 class PolicyWriter:
     def __init__(self, client: Any):
         self._client = client
@@ -473,7 +491,7 @@ class PolicyWriter:
             "岗位名称": p.get("job_title", ""),
             "保险公司": policy_info.get("insurance_company", ""),
             # ⚠️ 本表「保单类型」是**文本**字段（type=1），值用 "主保单" / "批单"
-            "保单类型": policy_info.get("policy_type", ""),
+            "保单类型": normalize_worker_policy_type(policy_info),
             "保单号": policy_info.get("main_policy_number", ""),
             "批单号": policy_info.get("batch_policy_number", ""),
         }
