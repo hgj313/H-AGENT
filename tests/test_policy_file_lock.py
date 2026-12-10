@@ -125,7 +125,7 @@ class TestWritePersonsReplace(unittest.TestCase):
                 "姓名": "张三", "证件号码": "110101199001011234"}},
         ])
         writer = PolicyWriter(client)
-        stat = writer.write_persons([self._person()], {})
+        stat = writer.write_persons([self._person()], {}, gate=False)
 
         self.assertEqual(stat["created"], 0, "命中已有行不应新增")
         self.assertEqual(stat["updated"], 1, "应替换已有行")
@@ -141,7 +141,7 @@ class TestWritePersonsReplace(unittest.TestCase):
                 "姓名": "张三", "证件号码": "110101199001011234"}},
         ])
         writer = PolicyWriter(client)
-        stat = writer.write_persons([self._person()], {})
+        stat = writer.write_persons([self._person()], {}, gate=False)
         self.assertEqual(stat["updated"], 2)
         self.assertEqual({u["record_id"] for u in client.updated}, {"recA", "recB"})
 
@@ -149,7 +149,7 @@ class TestWritePersonsReplace(unittest.TestCase):
         """替换语义必须先建全表索引 → 应触发一次轻量检索"""
         client = _FakeClient([])
         writer = PolicyWriter(client)
-        writer.write_persons([self._person()], {})
+        writer.write_persons([self._person()], {}, gate=False)
         self.assertEqual(client.search_calls, 1, "应构建一次全表去重索引")
 
     def test_stale_external_index_is_rebuilt_inside_lock(self):
@@ -160,7 +160,7 @@ class TestWritePersonsReplace(unittest.TestCase):
         ])
         writer = PolicyWriter(client)
         stale_index = {}          # 锁外快照：空的 → 会误判「不存在」
-        stat = writer.write_persons([self._person()], {}, index=stale_index)
+        stat = writer.write_persons([self._person()], {}, index=stale_index, gate=False)
         self.assertEqual(stat["created"], 0, "锁外索引必须被锁内重建，不应重复创建")
         self.assertEqual(stat["updated"], 1)
         self.assertEqual(len(client.created), 0)
@@ -177,7 +177,7 @@ class TestWritePersonsReplace(unittest.TestCase):
         with cross_process_lock("worker_insurance", timeout=5):
             idx = writer._build_existing_index()
             scans_before = client.search_calls
-            stat = writer.write_persons([self._person()], {}, index=idx)
+            stat = writer.write_persons([self._person()], {}, index=idx, gate=False)
         self.assertEqual(stat["updated"], 1)
         self.assertEqual(client.search_calls, scans_before, "持锁时不应重复全表扫描")
 
@@ -187,8 +187,8 @@ class TestWritePersonsReplace(unittest.TestCase):
         writer = PolicyWriter(client)
         idx = writer._build_existing_index()
         with cross_process_lock("worker_insurance", timeout=5):
-            first = writer.write_persons([self._person()], {}, index=idx)
-            second = writer.write_persons([self._person()], {}, index=idx)
+            first = writer.write_persons([self._person()], {}, index=idx, gate=False)
+            second = writer.write_persons([self._person()], {}, index=idx, gate=False)
         self.assertEqual(first["created"], 1)
         self.assertEqual(second["created"], 0, "第二批应命中索引做替换")
         self.assertEqual(second["updated"], 1)
@@ -196,7 +196,7 @@ class TestWritePersonsReplace(unittest.TestCase):
     def test_new_person_created_when_absent(self):
         client = _FakeClient([])
         writer = PolicyWriter(client)
-        stat = writer.write_persons([self._person()], {})
+        stat = writer.write_persons([self._person()], {}, gate=False)
         self.assertEqual(stat["created"], 1)
         self.assertEqual(len(client.created), 1)
 
@@ -205,7 +205,7 @@ class TestWritePersonsReplace(unittest.TestCase):
         client = _FakeClient([])
         writer = PolicyWriter(client)
         stat = writer.write_persons(
-            [self._person(), self._person(), self._person()], {})
+            [self._person(), self._person(), self._person()], {}, gate=False)
         self.assertEqual(stat["created"], 1, "批内同一人应去重")
         self.assertEqual(len(client.created), 1)
 
@@ -214,7 +214,7 @@ class TestWritePersonsReplace(unittest.TestCase):
         client = _FakeClient([])
         writer = PolicyWriter(client)
         stat = writer.write_persons(
-            [self._person(name="张三"), self._person(name="李四")], {})
+            [self._person(name="张三"), self._person(name="李四")], {}, gate=False)
         self.assertEqual(stat["created"], 2)
 
     def test_empty_name_falls_back_to_id_only(self):
@@ -222,21 +222,21 @@ class TestWritePersonsReplace(unittest.TestCase):
         client = _FakeClient([])
         writer = PolicyWriter(client)
         stat = writer.write_persons(
-            [{"name": "", "id_number": "X9"}, {"name": "", "id_number": "X9"}], {})
+            [{"name": "", "id_number": "X9"}, {"name": "", "id_number": "X9"}], {}, gate=False)
         self.assertEqual(stat["created"], 1)
 
     def test_person_without_name_and_id_skipped(self):
         """姓名与证件号都为空 → 跳过"""
         client = _FakeClient([])
         writer = PolicyWriter(client)
-        stat = writer.write_persons([{"name": "", "id_number": ""}], {})
+        stat = writer.write_persons([{"name": "", "id_number": ""}], {}, gate=False)
         self.assertEqual(stat["created"], 0)
         self.assertEqual(len(client.created), 0)
 
     def test_empty_persons_returns_zero(self):
         client = _FakeClient([])
         writer = PolicyWriter(client)
-        stat = writer.write_persons([], {})
+        stat = writer.write_persons([], {}, gate=False)
         self.assertEqual(stat["created"], 0)
         self.assertEqual(stat["updated"], 0)
 
@@ -248,7 +248,7 @@ class TestWritePersonsReplace(unittest.TestCase):
 
         client = _Boom([])
         writer = PolicyWriter(client)
-        stat = writer.write_persons([self._person()], {})
+        stat = writer.write_persons([self._person()], {}, gate=False)
         self.assertEqual(stat["created"], -1)
         self.assertIn("error", stat)
 
@@ -265,7 +265,7 @@ class TestWritePersonsReplace(unittest.TestCase):
             return orig(records, table_id=table_id, **kw)
 
         client.batch_create = spy
-        writer.write_persons([self._person()], {})
+        writer.write_persons([self._person()], {}, gate=False)
         self.assertTrue(seen.get("held"), "写入时必须持有 worker_insurance 锁")
 
 

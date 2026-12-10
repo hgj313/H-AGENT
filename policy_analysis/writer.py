@@ -9,6 +9,11 @@
    - 命中已有记录 → batch_update **替换**（同一人多条历史行全部替换）
    - 未命中 → batch_create 新增
    - 状态 = 增保→正常，减保→失效
+   - ⚠️ **起期闸门（2026-12-11）**：`write_persons` 是本表**唯一写入口**，
+     闸门就装在这里 —— 未到保单起始时间的人一律暂存到
+     `policy_roster_pending.json`，到期由 watcher 补写。
+     这样 `import_local_pdfs` / `fill_missing_policy_no` / `reanalyze_pending`
+     等旁路入口也无法绕过（12-09 那批 12-15 起期的人就是这么漏进去的）。
 """
 
 import logging
@@ -180,6 +185,7 @@ def normalize_worker_policy_type(policy_info: Dict[str, Any]) -> str:
 class PolicyWriter:
     def __init__(self, client: Any):
         self._client = client
+        self._period = None      # PolicyPeriodResolver（判期用，懒加载）
 
     # ==================== 保险单表：保单号/批单号/类型/期间 回写 ====================
 
@@ -255,8 +261,11 @@ class PolicyWriter:
     # ==================== 工人保险清单表：人员回写（去重） ====================
 
     def write_persons(self, persons: List[dict], policy_info: Dict[str, Any],
-                      index: Optional[Dict[str, List[str]]] = None) -> Dict[str, int]:
-        """回写人员清单，返回 {"created": n, "updated": n}
+                      index: Optional[Dict[str, List[str]]] = None,
+                      *, gate: bool = True, record_id: str = "",
+                      fingerprint: str = "",
+                      resolver: Any = None) -> Dict[str, int]:
+        """回写人员清单，返回 {"created": n, "updated": n, "deferred": n}
 
         policy_info 需含：main_policy_number / batch_policy_number / policy_type /
         insurance_company / overall_start_date / overall_end_date
@@ -264,6 +273,19 @@ class PolicyWriter:
         index: 可选的外部索引 {去重键: [record_id, ...]}。
             ⚠️ 批量场景必须传入，否则每个文件都要拉一次全表建索引，
             N 个文件 = N 次全表扫描。传入后会就地增量维护（新增记录也写回索引）。
+
+        gate（2026-12-11）:
+            True（默认）→ 先判期：未起期的人暂存到 `policy_roster_pending.json`，
+                到期由 watcher `_flush_due_rosters` 补写；返回值里 `deferred`
+                是本批被暂存的人数。
+                ⚠️ 闸门装在这里而不是 watcher，就是为了让
+                   `import_local_pdfs` / `fill_missing_policy_no` /
+                   `reanalyze_pending` 这些旁路入口也绕不过去。
+            False → 不判期，直接写（仅供 watcher 补写暂存队列时使用，
+                队列本身已经判过期；重复判期会把条目再次丢回队列）。
+
+        record_id / fingerprint: 暂存队列的归属标识。监听传 `record_id:file_token`；
+            其它入口留空，自动用 `policy:<保单号>:<起期>`。
 
         ⚠️ **跨进程并发安全（2026-11-30 修复）**
         本表会被「常驻监听」与「批量导入」两个进程同时写入。
@@ -277,6 +299,19 @@ class PolicyWriter:
         """
         if not persons:
             return {"created": 0, "updated": 0}
+
+        deferred = 0
+        deferred_start = ""
+        if gate:
+            # ⚠️ 判期在锁外做：可能触发飞书/本地库查询（网络 IO），
+            #    不能把它塞进人员写锁的临界区里拖慢其它进程。
+            persons, gate_stat = self._gate_persons(
+                persons, policy_info, record_id, fingerprint, resolver)
+            deferred = int(gate_stat.get("deferred") or 0)
+            deferred_start = str(gate_stat.get("deferred_start") or "")
+            if not persons:
+                return {"created": 0, "updated": 0,
+                        "deferred": deferred, "deferred_start": deferred_start}
 
         # 记录进入函数时本进程是否已持有写锁：
         #   True  → 调用方（如批量导入）已持锁并在锁内建好 index → 索引必然新鲜
@@ -305,7 +340,75 @@ class PolicyWriter:
                 else:  # pragma: no cover
                     existing = fresh
 
-            return self._write_persons_locked(persons, policy_info, existing, index)
+            stat = self._write_persons_locked(persons, policy_info, existing, index)
+            if deferred or deferred_start:
+                stat["deferred"] = deferred
+                stat["deferred_start"] = deferred_start
+            return stat
+
+    # ==================== 起期闸门：未到保单起始时间 → 暂存 ====================
+
+    def _period_resolver(self):
+        """懒加载保险期间解析器（批单 → 主保单期间）"""
+        if self._period is None:
+            from .policy_period import PolicyPeriodResolver
+            self._period = PolicyPeriodResolver(client=self._client)
+        return self._period
+
+    @staticmethod
+    def _defer_key(policy_info: Dict[str, Any], start_raw: str,
+                   unresolved: bool = False) -> str:
+        """非监听入口的暂存队列键：同一保单 + 同一起期 → 同一条目"""
+        main = str((policy_info or {}).get("main_policy_number") or "").strip()
+        batch = str((policy_info or {}).get("batch_policy_number") or "").strip()
+        no = main or batch or "unknown"
+        if unresolved:
+            return "policy:%s:unresolved" % no
+        return "policy:%s:%s" % (no, start_raw or "-")
+
+    def _gate_persons(self, persons: List[dict], policy_info: Dict[str, Any],
+                      record_id: str = "", fingerprint: str = "",
+                      resolver: Any = None):
+        """判期 + 按人拆分 → (可入库人员, {"deferred": n, "deferred_start": s})
+
+        2026-12-11：闸门下沉到 `write_persons` 的唯一目的是让所有入口都受限。
+        判期口径见 `roster_gate.resolve_start`：AI 期间 → 主保单期间（批单走
+        主保单）→ 人员级最早起始；**三级全空则暂存，不再放行**。
+        """
+        from . import roster_gate
+
+        if resolver is None:
+            resolver = self._period_resolver()
+        decision = roster_gate.resolve_start(policy_info, resolver=resolver)
+
+        main = str((policy_info or {}).get("main_policy_number") or "").strip()
+        batch = str((policy_info or {}).get("batch_policy_number") or "").strip()
+        no = main or batch or "-"
+
+        if decision.unresolved:
+            key = fingerprint or self._defer_key(policy_info, "", True)
+            roster_gate.defer_persons(key, record_id, policy_info, persons,
+                                      start_raw="", unresolved=True)
+            logger.warning(
+                "人员入库暂存：保单 %s 的保险期间在 AI/主保单/人员行三处均为空，"
+                "%d 人暂存，%d 小时后重试解析（不再「空值即放行」）",
+                no, len(persons), roster_gate.UNRESOLVED_RETRY_SEC // 3600)
+            return [], {"deferred": len(persons), "deferred_start": ""}
+
+        due, future = roster_gate.split_due(persons, decision.start)
+        if future:
+            start_raw = roster_gate.earliest_start(future, decision.start)
+            key = fingerprint or self._defer_key(policy_info, start_raw)
+            roster_gate.defer_persons(key, record_id, policy_info, future,
+                                      start_raw=start_raw)
+            logger.info(
+                "人员入库延后：保单 %s 起始时间未到（%s）→ %d 人暂存、%d 人已起期立即入库",
+                no, decision.describe(), len(future), len(due))
+            return due, {"deferred": len(future), "deferred_start": start_raw}
+
+        logger.info("人员入库判期通过：保单 %s 起始 %s（来源 %s）→ %d 人",
+                    no, decision.raw or "-", decision.source or "-", len(due))
+        return due, {"deferred": 0, "deferred_start": ""}
 
     def _write_persons_locked(self, persons: List[dict], policy_info: Dict[str, Any],
                               existing: Dict[str, List[str]],

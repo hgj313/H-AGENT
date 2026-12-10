@@ -28,6 +28,7 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -334,21 +335,24 @@ class PolicyWatcher:
                 # 6. 回写工人保险清单表 —— **前置条件**（2026-12-08 用户需求）：
                 #    只有「今天 >= 保单起始时间」才入库；起始时间在未来 → 暂存，
                 #    到期由 _flush_due_rosters 自动补写。
-                #    ⚠️ 不能直接丢弃：监听对每条记录只处理一次（之后状态 done 永久跳过），
-                #       当场丢掉 persons 等到期后也再没人来写 → 人员永久缺失。
+                #    ⚠️ 2026-12-11：闸门已**下沉到 writer.write_persons**（唯一写入口），
+                #       这里只读返回值里的 deferred 人数，不再自己判期 ——
+                #       否则批量导入等旁路入口继续绕过（12-09 那批 12-15 起期的人
+                #       就是这样进表的）。
+                roster_stat = {}
                 deferred_roster = False
                 if result["persons"]:
-                    start = result.get("overall_start_date", "")
-                    if roster_gate.is_started(start):
-                        self._writer.write_persons(result["persons"], result)
-                    else:
-                        deferred_roster = True
-                        roster_gate.defer(fingerprint, record_id, result)
+                    roster_stat = self._writer.write_persons(
+                        result["persons"], result,
+                        record_id=record_id, fingerprint=fingerprint) or {}
+                    deferred_roster = bool(int(roster_stat.get("deferred") or 0))
+                    if deferred_roster:
                         logger.info(
                             "人员入库延后：保单 %s 起始时间 %s 未到（今天 %s），"
                             "%d 人已暂存，到期自动补写",
                             result["main_policy_number"] or result["batch_policy_number"],
-                            start, time.strftime("%Y-%m-%d"), len(result["persons"]))
+                            roster_stat.get("deferred_start") or result.get("overall_start_date", ""),
+                            time.strftime("%Y-%m-%d"), roster_stat.get("deferred"))
 
                 # 记录哪些字段仍缺失 → 下一轮轮询继续重试
                 # ⚠️ 2026-12-08 修复：旧逻辑只要「保险单号」非空就永远跳过，
@@ -363,7 +367,8 @@ class PolicyWatcher:
                 }
                 if deferred_roster:
                     entry["persons_deferred"] = True
-                    entry["deferred_start"] = result.get("overall_start_date", "")
+                    entry["deferred_start"] = (roster_stat.get("deferred_start")
+                                               or result.get("overall_start_date", ""))
                 if missing:
                     entry["incomplete"] = True
                     entry["missing"] = missing
@@ -429,6 +434,15 @@ class PolicyWatcher:
         ptype = result.get("policy_type", "")
         main_no = result.get("main_policy_number", "")
         batch_no = result.get("batch_policy_number", "")
+
+        # ⚠️ 2026-12-11：类型为空时按「有没有批单号」推定。
+        #    旧逻辑只在 ptype == "批单" 时才去主保单取期间；类型识别失败的批单
+        #    会走到「主保单：只补空缺」分支，期间永远补不上 → 闸门判期无依据，
+        #    而「保险单」表里那批空行正是这样产生的。
+        if not ptype and (batch_no or main_no):
+            ptype = "批单" if batch_no else "主保单"
+            result["policy_type"] = ptype
+            logger.info("保单类型缺失，按号推定：%s（主=%s 批=%s）", ptype, main_no, batch_no)
 
         if ptype == "主保单" and result.get("overall_start_date") and result.get("overall_end_date"):
             return  # 主保单期间齐全，无需查
@@ -503,8 +517,45 @@ class PolicyWatcher:
                 pending.pop(fp, None)
                 changed = True
                 continue
+
+            # 期间原本解析不出的条目（2026-12-11）：每轮到达 retry_after 后重试解析
+            #   —— 「保险单」表/本地库可能已经回填，届时无需人工干预即可自动入库
+            if entry.get("unresolved"):
+                decision = roster_gate.resolve_start(
+                    info, resolver=getattr(self, "_period", None))
+                if decision.unresolved:
+                    entry["attempts"] = int(entry.get("attempts", 0)) + 1
+                    if entry["attempts"] < roster_gate.UNRESOLVED_MAX_ATTEMPTS:
+                        entry["retry_after"] = (
+                            datetime.now() + timedelta(
+                                seconds=roster_gate.UNRESOLVED_RETRY_SEC)
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        entry["last_error"] = "保险期间仍无法确定（AI/主保单/人员行均为空）"
+                        pending[fp] = entry
+                        changed = True
+                        logger.warning(
+                            "暂存人员 %s 期间仍无法确定（第 %d 次），%d 小时后重试",
+                            fp, entry["attempts"], roster_gate.UNRESOLVED_RETRY_SEC // 3600)
+                        continue
+                    logger.warning(
+                        "暂存人员 %s 期间重试 %d 次仍无法确定，按旧口径入库（宁写不丢）",
+                        fp, entry["attempts"])
+                    entry.pop("unresolved", None)
+                else:
+                    entry.pop("unresolved", None)
+                    entry.pop("retry_after", None)
+                    entry["start_date"] = decision.raw
+                    if not decision.started:
+                        pending[fp] = entry
+                        changed = True
+                        logger.info("暂存人员 %s 期间已解析（%s），但尚未起期，继续等待",
+                                    fp, decision.describe())
+                        continue
+                    logger.info("暂存人员 %s 期间已解析（%s），到期补写", fp, decision.describe())
+
             try:
-                stat = self._writer.write_persons(persons, info)
+                # gate=False：队列本身已经判过期，重复判期会把条目再次丢回队列
+                stat = self._writer.write_persons(persons, info, gate=False)
             except Exception as e:
                 entry["attempts"] = int(entry.get("attempts", 0)) + 1
                 entry["last_error"] = str(e)[:300]

@@ -33,7 +33,13 @@ def _d(offset_days: int) -> str:
 
 
 class FakeWriter:
-    """记录 write_persons 调用；可模拟抛异常 / 返回失败"""
+    """模拟 PolicyWriter.write_persons 的闸门语义（记录真正入库的人）
+
+    ⚠️ 2026-12-11：闸门已下沉到 writer.write_persons，watcher 只读返回值。
+       这里的假 writer 复刻同一套判期/拆分/暂存动作，用于验证 watcher 的接线
+       （状态标记、不写未起期人员）。真正的判期逻辑另有 TestWriterGate 用例
+       用真实 PolicyWriter + 假客户端验证。
+    """
 
     def __init__(self, stat=None, boom=False):
         self.calls = []
@@ -41,11 +47,35 @@ class FakeWriter:
         self._stat = {"created": 1, "updated": 0} if stat is None else stat
         self._boom = boom
 
-    def write_persons(self, persons, policy_info, index=None):
+    def write_persons(self, persons, policy_info, index=None, *, gate=True,
+                      record_id="", fingerprint="", resolver=None):
+        deferred, deferred_start = 0, ""
+        if gate:
+            decision = G.resolve_start(policy_info, resolver=resolver)
+            no = (policy_info or {}).get("main_policy_number") or "unknown"
+            if decision.unresolved:
+                G.defer_persons(fingerprint or "policy:%s:unresolved" % no,
+                                record_id, policy_info, persons, unresolved=True)
+                return {"created": 0, "updated": 0,
+                        "deferred": len(persons), "deferred_start": ""}
+            due, future = G.split_due(persons, decision.start)
+            if future:
+                start = G.earliest_start(future, decision.start)
+                G.defer_persons(fingerprint or "policy:%s:%s" % (no, start),
+                                record_id, policy_info, future, start_raw=start)
+                deferred, deferred_start = len(future), start
+                if not due:
+                    return {"created": 0, "updated": 0,
+                            "deferred": deferred, "deferred_start": deferred_start}
+            persons = due
         self.calls.append((list(persons), dict(policy_info)))
         if self._boom:
             raise RuntimeError("模拟写表失败")
-        return dict(self._stat)
+        stat = dict(self._stat)
+        if deferred:
+            stat["deferred"] = deferred
+            stat["deferred_start"] = deferred_start
+        return stat
 
     def write_policy_numbers(self, *a, **kw):
         self.policy_calls.append((a, kw))
@@ -197,12 +227,29 @@ class TestProcessRecordGate(unittest.TestCase):
         self.assertEqual(len(writer.policy_calls), 1)
 
     def test_started_policy_writes_persons_immediately(self):
-        for start in (_d(0), _d(-30), ""):
+        for start in (_d(0), _d(-30)):
             writer = FakeWriter()
             w = _watcher(_result(start), writer)
             w._process_record(_record())
             self.assertEqual(len(writer.calls), 1, "起始=%r 应立即入库" % start)
             self.assertEqual(G.load_pending(), {})
+
+    def test_unknown_period_defers_instead_of_writing(self):
+        """⚠️ 2026-12-11 口径变更：三级来源全空 → 暂存，不再「空值即放行」
+
+        旧口径下 start="" 会直接入库，这正是 12-15 起期的人 12-09 进表的原因
+        （「保险单」表那批记录类型/期间全空，判期读到空值 → 放行）。
+        """
+        writer = FakeWriter()
+        w = _watcher(_result(""), writer)
+        w._process_record(_record())
+        self.assertEqual(writer.calls, [], "期间无法确定不得入库")
+        pending = G.load_pending()
+        self.assertIn("recA:tok1", pending)
+        self.assertTrue(pending["recA:tok1"].get("unresolved"))
+        self.assertIn("retry_after", pending["recA:tok1"])
+        # 未到期（retry_after 在未来）→ 本轮不会被补写
+        self.assertEqual(G.due_keys(pending), [])
 
 
 class TestFlushDue(unittest.TestCase):
@@ -282,6 +329,192 @@ class TestNeedsWorkSkipsPending(unittest.TestCase):
         # 队列清空（已补写）后，若字段仍缺才允许再处理
         w._pending = {}
         self.assertFalse(w._needs_work(rec))                # 无 incomplete 标记 → 跳过
+
+
+class TestResolveStart(unittest.TestCase):
+    """判期三级来源：AI 期间 → 主保单期间（批单走主保单）→ 人员级最早起始"""
+
+    class _Resolver:
+        def __init__(self, start="", end="", source="feishu", seen=None):
+            self._p = Period(start, end, source)
+            self.seen = seen if seen is not None else []
+
+        def resolve(self, main="", batch=""):
+            self.seen.append((main, batch))
+            return self._p
+
+    def test_ai_period_wins(self):
+        g = G.resolve_start({"overall_start_date": _d(5),
+                             "persons": [{"start_date": _d(-100)}]})
+        self.assertFalse(g.started)
+        self.assertEqual(g.source, "ai")
+
+    def test_batch_looks_up_main_policy(self):
+        """批单自身没有期间 → 用主保单号解析（2026-12-11 用户强调的规则）"""
+        seen = []
+        g = G.resolve_start({"policy_type": "批单", "overall_start_date": "",
+                             "main_policy_number": "M1", "batch_policy_number": "B1"},
+                            resolver=self._Resolver(_d(3), _d(400), "feishu", seen))
+        self.assertFalse(g.started)
+        self.assertTrue(g.source.startswith("resolver"))
+        self.assertEqual(seen, [("M1", "B1")])
+
+    def test_person_dates_fallback(self):
+        g = G.resolve_start({"overall_start_date": "",
+                             "persons": [{"start_date": _d(-2)}, {"start_date": _d(9)}]},
+                            resolver=self._Resolver())
+        self.assertTrue(g.started, "人员级最早起始已过 → 允许先入库已起期的人")
+        self.assertEqual(g.source, "person")
+
+    def test_all_sources_empty_is_unresolved(self):
+        g = G.resolve_start({"overall_start_date": "", "persons": []},
+                            resolver=self._Resolver())
+        self.assertTrue(g.unresolved)
+        self.assertFalse(g.started)
+
+    def test_mixed_persons_split(self):
+        due, future = G.split_due(
+            [{"name": "已起期", "start_date": _d(-1)},
+             {"name": "未起期", "start_date": _d(10)},
+             {"name": "无日期"}], None)
+        self.assertEqual([p["name"] for p in due], ["已起期", "无日期"])
+        self.assertEqual([p["name"] for p in future], ["未起期"])
+
+    def test_unresolved_entry_not_due_before_retry(self):
+        entry = G.make_entry_from_info("recA", {"main_policy_number": "P1"},
+                                       [{"name": "张三"}], unresolved=True)
+        self.assertEqual(G.due_keys({"k": entry}), [])
+        future_ts = (datetime.now() + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        entry["retry_after"] = future_ts
+        self.assertEqual(G.due_keys({"k": entry}), [])
+
+
+class _StubClient:
+    """只记录写入动作，不联网"""
+
+    def __init__(self, worker_records=None):
+        self.records = list(worker_records or [])
+        self.created = []
+        self.updated = []
+
+    def search_records(self, table_id="", field_names=None, page_size=500, **kw):
+        return list(self.records)
+
+    def list_records(self, table_id="", page_size=500, **kw):
+        return list(self.records)
+
+    def batch_create(self, records, table_id="", **kw):
+        out = []
+        for i, r in enumerate(records):
+            rid = "recNEW%02d" % i
+            self.created.append((rid, r.get("fields") or {}))
+            out.append({"record_id": rid, "fields": r.get("fields") or {}})
+        return out
+
+    def batch_update(self, records, table_id="", **kw):
+        self.updated.extend(records)
+        return list(records)
+
+
+class Period:
+    def __init__(self, start="", end="", source=""):
+        self.start_date = start
+        self.end_date = end
+        self.source = source
+        self.main_policy_number = ""
+
+    @property
+    def found(self):
+        return bool(self.start_date or self.end_date)
+
+
+class TestWriterGate(unittest.TestCase):
+    """闸门下沉到 writer.write_persons：任何入口（批量导入/回填/监听）都绕不过"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="roster_gate_")
+        self._orig = G.PENDING_PATH
+        G.PENDING_PATH = os.path.join(self.tmp, "policy_roster_pending.json")
+
+    def tearDown(self):
+        G.PENDING_PATH = self._orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _writer(self, client=None):
+        from policy_analysis.writer import PolicyWriter
+        return PolicyWriter(client or _StubClient())
+
+    def test_future_policy_not_written(self):
+        from unittest import mock
+        client = _StubClient()
+        info = {"main_policy_number": "P1", "batch_policy_number": "",
+                "policy_type": "主保单", "overall_start_date": _d(7),
+                "overall_end_date": _d(370)}
+        w = self._writer(client)
+        with mock.patch.object(w, "_build_existing_index", lambda: {}):
+            stat = w.write_persons([{"name": "廖世炳", "id_number": "X1",
+                                     "start_date": _d(7)}], info,
+                                   record_id="recA", fingerprint="recA:tok")
+        self.assertEqual(len(client.created), 0, "未起期不得建行")
+        self.assertEqual(stat.get("deferred"), 1)
+        self.assertIn("recA:tok", G.load_pending())
+
+    def test_batch_period_from_main_policy(self):
+        """批单没有自己的期间 → 用主保单期间判期"""
+        client = _StubClient()
+        info = {"main_policy_number": "M1", "batch_policy_number": "B1",
+                "policy_type": "", "overall_start_date": ""}
+        w = self._writer(client)
+        with mock.patch.object(w, "_build_existing_index", lambda: {}):
+            stat = w.write_persons([{"name": "新加人员", "id_number": "X2"}], info,
+                                   resolver=TestResolveStart._Resolver(_d(4), _d(300)))
+        self.assertEqual(len(client.created), 0)
+        self.assertEqual(stat.get("deferred"), 1)
+
+    def test_started_written(self):
+        client = _StubClient()
+        info = {"main_policy_number": "P2", "overall_start_date": _d(-10),
+                "overall_end_date": _d(300)}
+        w = self._writer(client)
+        with mock.patch.object(w, "_build_existing_index", lambda: {}):
+            stat = w.write_persons([{"name": "张三", "id_number": "X3"}], info)
+        self.assertEqual(len(client.created), 1)
+        self.assertFalse(stat.get("deferred"))
+        self.assertEqual(G.load_pending(), {})
+
+    def test_unknown_period_defers(self):
+        client = _StubClient()
+        info = {"main_policy_number": "P3", "overall_start_date": ""}
+        w = self._writer(client)
+        with mock.patch.object(w, "_build_existing_index", lambda: {}):
+            stat = w.write_persons([{"name": "无期间", "id_number": "X4"}], info,
+                                   resolver=TestResolveStart._Resolver())
+        self.assertEqual(len(client.created), 0, "期间无法确定不得入库")
+        self.assertEqual(stat.get("deferred"), 1)
+        self.assertTrue(list(G.load_pending().values())[0].get("unresolved"))
+
+    def test_split_by_person(self):
+        """批单里续保（已起期）+ 新增（未起期）→ 只写已起期的人"""
+        client = _StubClient()
+        info = {"main_policy_number": "P4", "batch_policy_number": "B4",
+                "overall_start_date": _d(-5), "overall_end_date": _d(300)}
+        w = self._writer(client)
+        with mock.patch.object(w, "_build_existing_index", lambda: {}):
+            stat = w.write_persons(
+                [{"name": "续保", "id_number": "X5", "start_date": _d(-5)},
+                 {"name": "新增", "id_number": "X6", "start_date": _d(6)}], info)
+        self.assertEqual([r[1].get("姓名") for r in client.created], ["续保"])
+        self.assertEqual(stat.get("deferred"), 1)
+
+    def test_gate_disabled_writes_all(self):
+        """补写暂存队列时 gate=False —— 不能再判期回丢队列"""
+        client = _StubClient()
+        w = self._writer(client)
+        with mock.patch.object(w, "_build_existing_index", lambda: {}):
+            w.write_persons([{"name": "张三", "id_number": "X7"}],
+                            {"main_policy_number": "P5", "overall_start_date": ""},
+                            gate=False)
+        self.assertEqual(len(client.created), 1)
 
 
 if __name__ == "__main__":
